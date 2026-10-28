@@ -288,13 +288,23 @@ REAL lowpass_update_y(LPFs *f_y, REAL input_y) {
     return f_y->prev_output_y;
 }
 
-// Y_Pos 
-// void suspension_p4ps5_PD_Yaxis(REAL Y_Pos){
+/* One control period is one EPWM1 interrupt, including both active axes. */
+static BOOL yzk_common_ready = FALSE;
+static unsigned int yzk_controlled_axes = 0;
+static REAL yzk_control_cos = 1.0;
+static REAL yzk_control_sin = 0.0;
+static REAL yzk_position_cos = 1.0;
+static REAL yzk_position_sin = 0.0;
 
-// }
-// X_Pos 
-void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos){
-    
+void YZK_BeginControlPeriod(void){
+    yzk_common_ready = FALSE;
+    yzk_controlled_axes = 0;
+}
+
+void YZK_UpdateCommon(void){
+    /* Mode 7 calls this for either axis; shared states advance only once. */
+    if (yzk_common_ready) return;
+
     /* pseudo encoder */
     if (fabsf(debug_2.Overwrite_Current_Frequency) > 0){
         debug_2.Overwrite_theta_d += CL_TS * debug_2.Overwrite_Current_Frequency * 2 * M_PI;
@@ -305,15 +315,13 @@ void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos){
         debug_2.Overwrite_theta_d = 0.0;
     }
 
-    // 用椭圆检测相减的距离 记得是45° 给进来给到椭圆角度
+    if (BOOL_eccentricity){
         place_sensor[0] = place_sensor[0] * 30 / 4.964 - 15;
         place_sensor[1] = place_sensor[1] * 30 / 4.964 - 15;
-        // 做一个数据截断 x轴
         if (place_sensor[0] >= 0)
         place_sensor[0] = floor(place_sensor[0] * 300.0) / 300;
         else
         place_sensor[0] = ceil(place_sensor[0] * 300.0)  / 300;
-        // 做一个数据截断 y轴
         if (place_sensor[1] >= 0)
         place_sensor[1] = floor(place_sensor[1] * 300.0) / 300;
         else
@@ -321,18 +329,14 @@ void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos){
 
         place_sensor[5] = place_sensor[5] * 30 / 5.01 - 15;
         place_sensor[7] = place_sensor[7] * 30 / 5.01 - 15;
-        // 做一个数据截断 x轴
         if (place_sensor[5] >= 0)
         place_sensor[5] = floor(place_sensor[5] * 300.0) / 300;
         else
         place_sensor[5] = ceil(place_sensor[5] * 300.0)  / 300;
-        // 做一个数据截断 y轴
         if (place_sensor[7] >= 0)
         place_sensor[7] = floor(place_sensor[7] * 300.0) / 300;
         else
         place_sensor[7] = ceil(place_sensor[7] * 300.0)  / 300;
-    if(BOOL_eccentricity)
-        {
         const REAL SENSOR_RADIUS = 20.0;
         const REAL R_MIN = 1e-3;
         const REAL EPS = 1e-12;
@@ -419,17 +423,22 @@ void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos){
 
         V0_V45_N = varTHETA_45 - varTHETA_0;
         V0_V45_P = varTHETA_45 + varTHETA_0;
-        }
-        
+    }
+
+    yzk_position_cos = cos(YZK_CTRL.varTheta);
+    yzk_position_sin = sin(YZK_CTRL.varTheta);
+    if (pseudo_Encoder){
+        yzk_control_cos = cos(debug_2.Overwrite_theta_d);
+        yzk_control_sin = sin(debug_2.Overwrite_theta_d);
+    }else{
+        yzk_control_cos = yzk_position_cos;
+        yzk_control_sin = yzk_position_sin;
+    }
+
     if(! ONLY_CURRENT_LOOP_TEST){
-        /* 位置环 */    
-        // 1. 误差
-        // YZK_CTRL.prev_error_X = YZK_CTRL.Err_X; // 保存上次误差
-        // YZK_CTRL.disFbk_X = X_Pos;
-        // YZK_CTRL.varTheta = (*CTRL).i->theta_d_elec;
+        /* 位置环 */
         YZK_CTRL.Err_X_1 = YZK_CTRL.CMD_X - YZK_CTRL.disFbk_X;
         YZK_CTRL.Err_X_2 = YZK_CTRL.CMD_X - YZK_CTRL.disFbk_X;
-        // YZK_CTRL.varTheta = (*CTRL).i->theta_d_elec;
         YZK_CTRL.Err_Y_1 = YZK_CTRL.CMD_Y - YZK_CTRL.disFbk_Y;
         YZK_CTRL.Err_Y_2 = YZK_CTRL.CMD_Y - YZK_CTRL.disFbk_Y;
 
@@ -439,355 +448,183 @@ void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos){
         YZK_CTRL.Err_X_2 = _lpf(YZK_CTRL.Err_X_2, YZK_CTRL.prev_error_X_2, 2513.27); // 400Hz
         YZK_CTRL.Err_Y_2 = _lpf(YZK_CTRL.Err_Y_2, YZK_CTRL.prev_error_Y_2, 2513.27); // 400Hz
 
-        // 2. 误差微分 (差分法)
         YZK_CTRL.LPFs_x.de_raw_X = (YZK_CTRL.Err_X_1 - YZK_CTRL.prev_error_X_1) * CL_TS_INVERSE;
         YZK_CTRL.LPFs_y.de_raw_Y = (YZK_CTRL.Err_Y_1 - YZK_CTRL.prev_error_Y_1) * CL_TS_INVERSE;
 
-        // 3. 低通滤波(获得/dot{Err_X})
-        // YZK_CTRL.LPFs.de_X = YZK_CTRL.LPFs.de_raw_X;
-        // lpf test //
-        // YZK_CTRL.LPFs.de_raw_X = cos(2 * F_freq_1 * M_PI * CTRL->timebase);
-        // YZK_CTRL.LPFs.de_raw_Y = cos(2 * F_freq_2 * M_PI * CTRL->timebase);
-        // lpf test //
-        // 低通滤波器：测量值，上一步的滤波器输出，时间常数的倒数
         YZK_CTRL.LPFs_x.de_X = lowpass_update_x(&YZK_CTRL.LPFs_x, YZK_CTRL.LPFs_x.de_raw_X);
         YZK_CTRL.LPFs_y.de_Y = lowpass_update_y(&YZK_CTRL.LPFs_y, YZK_CTRL.LPFs_y.de_raw_Y);
-        // YZK_CTRL.LPFs.de_X = 1; // lowpass_update(&YZK_CTRL.LPFs, YZK_CTRL.LPFs.de_raw_X);
-        // YZK_CTRL.LPFs.de_Y = 1; // lowpass_update(&YZK_CTRL.LPFs, YZK_CTRL.LPFs.de_raw_Y);
 
-    
-        // 4. 控制律: 磁链参考 看那张纸上的公式，找不到找YZK
-        // YZK_CTRL.CMD_psi_alpha = YZK_CTRL.KP_X * YZK_CTRL.Err_X + YZK_CTRL.KD_X * YZK_CTRL.LPFs.de_X;
-    
-        // if (YZK_CTRL.CMD_psi_alpha < 0.0) YZK_CTRL.CMD_psi_alpha = - sqrt(-YZK_CTRL.CMD_psi_alpha);   // 避免 sqrt 负数
-    
-        // if (YZK_CTRL.CMD_psi_alpha > 0.0) YZK_CTRL.CMD_psi_alpha = sqrt(YZK_CTRL.CMD_psi_alpha);    //注意传感器反装 如果不是这里要改
-    
-        // 5. 电流参考
-
-        // YZK_CTRL.CMD_F_X = I_ampa * cos(2 * F_freq_1 * M_PI * CTRL->timebase);
-        // YZK_CTRL.CMD_F_Y = I_ampa * sin(2 * F_freq_2 * M_PI * CTRL->timebase);
         YZK_CTRL.CMD_F_X_Kp = YZK_CTRL.KP_X * YZK_CTRL.Err_X_1;
-        YZK_CTRL.CMD_F_X_Kd = YZK_CTRL.KD_X * YZK_CTRL.LPFs_x.de_X; 
+        YZK_CTRL.CMD_F_X_Kd = YZK_CTRL.KD_X * YZK_CTRL.LPFs_x.de_X;
         if(YZK_CTRL.CMD_F_X_Kd > YZK_CTRL.KDLimit) YZK_CTRL.CMD_F_X_Kd = YZK_CTRL.KDLimit;
         else if(YZK_CTRL.CMD_F_X_Kd < -YZK_CTRL.KDLimit) YZK_CTRL.CMD_F_X_Kd = -YZK_CTRL.KDLimit;
-        /* Combine P and D terms into position force command */
-        // YZK_CTRL.CMD_F_X = YZK_CTRL.CMD_F_X_Kp + YZK_CTRL.CMD_F_X_Kd;
+        /* Preserve the existing manual force path; PD force feedback stays disabled. */
+        /* YZK_CTRL.CMD_F_X = YZK_CTRL.CMD_F_X_Kp + YZK_CTRL.CMD_F_X_Kd; */
 
         YZK_CTRL.CMD_F_Y_Kp = YZK_CTRL.KP_Y * YZK_CTRL.Err_Y_1;
         YZK_CTRL.CMD_F_Y_Kd = YZK_CTRL.KD_Y * YZK_CTRL.LPFs_y.de_Y;
         if(YZK_CTRL.CMD_F_Y_Kd > YZK_CTRL.KDLimit) YZK_CTRL.CMD_F_Y_Kd = YZK_CTRL.KDLimit;
         else if(YZK_CTRL.CMD_F_Y_Kd < -YZK_CTRL.KDLimit) YZK_CTRL.CMD_F_Y_Kd = -YZK_CTRL.KDLimit;
-        /* Combine P and D terms into position force command */
-        // YZK_CTRL.CMD_F_Y = YZK_CTRL.CMD_F_Y_Kp + YZK_CTRL.CMD_F_Y_Kd;
-        // K = 0;
-        // YZK_CTRL.CMD_F_X_prime = YZK_CTRL.CMD_F_X * cos(5 * M_PI / 12) - YZK_CTRL.CMD_F_Y * sin(5 * M_PI / 12);
-        // YZK_CTRL.CMD_F_Y_prime = YZK_CTRL.CMD_F_X * sin(5 * M_PI / 12) + YZK_CTRL.CMD_F_Y * cos(5 * M_PI / 12);
-        // 定子安装时的1号槽倾角 此时为0度
+        /* YZK_CTRL.CMD_F_Y = YZK_CTRL.CMD_F_Y_Kp + YZK_CTRL.CMD_F_Y_Kd; */
         YZK_CTRL.CMD_F_alpha = YZK_CTRL.CMD_F_X;
-        // 3 A -> 15 N mass of the rotor
         YZK_CTRL.CMD_F_beta  = YZK_CTRL.CMD_F_Y;
-        // YZK_CTRL.CMD_F_beta  = YZK_CTRL.CMD_F_Y + 30;
 
-        // YZK_CTRL.CMD_I_alpha = YZK_CTRL.motor.K_X * YZK_CTRL.CMD_F_alpha;
-        // YZK_CTRL.CMD_I_beta  = YZK_CTRL.motor.K_Y * YZK_CTRL.CMD_F_beta;
+        YZK_CTRL.CMD_I_alpha_1 = YZK_CTRL.motor.K_X * (YZK_CTRL.CMD_F_alpha * yzk_position_cos + YZK_CTRL.CMD_F_beta * yzk_position_sin);
+        YZK_CTRL.CMD_I_beta_1  = YZK_CTRL.motor.K_Y * ( - YZK_CTRL.CMD_F_alpha * yzk_position_sin + YZK_CTRL.CMD_F_beta * yzk_position_cos);
+        YZK_CTRL.CMD_I_alpha_2 = YZK_CTRL.CMD_I_alpha_1;
+        YZK_CTRL.CMD_I_beta_2 = YZK_CTRL.CMD_I_beta_1;
 
-        YZK_CTRL.CMD_I_alpha_1 = YZK_CTRL.motor.K_X * (YZK_CTRL.CMD_F_alpha * cos(YZK_CTRL.varTheta) + YZK_CTRL.CMD_F_beta * sin(YZK_CTRL.varTheta));
-        YZK_CTRL.CMD_I_beta_1  = YZK_CTRL.motor.K_Y * ( - YZK_CTRL.CMD_F_alpha * sin(YZK_CTRL.varTheta) + YZK_CTRL.CMD_F_beta * cos(YZK_CTRL.varTheta));
-        YZK_CTRL.CMD_I_alpha_2 = YZK_CTRL.motor.K_X * (YZK_CTRL.CMD_F_alpha * cos(YZK_CTRL.varTheta) + YZK_CTRL.CMD_F_beta * sin(YZK_CTRL.varTheta));
-        YZK_CTRL.CMD_I_beta_2  = YZK_CTRL.motor.K_Y * ( - YZK_CTRL.CMD_F_alpha * sin(YZK_CTRL.varTheta) + YZK_CTRL.CMD_F_beta * cos(YZK_CTRL.varTheta));
-        // YZK_CTRL.CMD_I_alpha = I_ampa * cos(YZK_CTRL.varTheta - M_PI/3) * cos(2 * F_freq * M_PI * CTRL->timebase);
-        // YZK_CTRL.CMD_I_alpha = cos(YZK_CTRL.varTheta) * YZK_CTRL.motor.K_X * YZK_CTRL.CMD_psi_alpha * 1 / (YZK_CTRL.motor.ge - YZK_CTRL.disFbk_X);
-    
+        YZK_CTRL.prev_error_X_1 = YZK_CTRL.Err_X_1;
+        YZK_CTRL.prev_error_Y_1 = YZK_CTRL.Err_Y_1;
+        YZK_CTRL.prev_error_X_2 = YZK_CTRL.Err_X_2;
+        YZK_CTRL.prev_error_Y_2 = YZK_CTRL.Err_Y_2;
     }
-    // /* Torque Part */
-    // (*CTRL).s->cosT = cos((*CTRL).i->theta_d_elec);
-    // (*CTRL).s->sinT = sin((*CTRL).i->theta_d_elec);
-    // /* D-Axis Current Loop */
-    // PID_iD->Fbk = 0.5 * CTRL_2.i->iDQ[0] + CTRL_1.i->iDQ[0];
-    // PID_iD->Ref = CTRL_2.i->cmd_iDQ[0];
-    // PID_iD->calc(PID_iD);
-    // /* Q-Axis Current Loop */
-    // PID_iQ->Fbk = 0.5 * CTRL_2.i->iDQ[1] + CTRL_1.i->iDQ[1];
-    // PID_iQ->Ref = CTRL_2.i->cmd_iDQ[1];
-    // PID_iQ->calc(PID_iQ);
-
-    // REAL decoupled_d_axis_voltage;
-    // REAL decoupled_q_axis_voltage;
-    // decoupled_d_axis_voltage = PID_iD->Out;
-    // decoupled_q_axis_voltage = PID_iQ->Out;
-    // /* 对补偿后的dq轴电压进行限幅度 */
-    // if (decoupled_d_axis_voltage > PID_iD->OutLimit) decoupled_d_axis_voltage = PID_iD->OutLimit;
-    // else if (decoupled_d_axis_voltage < -PID_iD->OutLimit) decoupled_d_axis_voltage = -PID_iD->OutLimit;
-    // if (decoupled_q_axis_voltage > PID_iQ->OutLimit) decoupled_q_axis_voltage = PID_iQ->OutLimit;
-    // else if (decoupled_q_axis_voltage < -PID_iQ->OutLimit) decoupled_q_axis_voltage = -PID_iQ->OutLimit;
-    // (*CTRL).o->cmd_uDQ[0] = decoupled_d_axis_voltage;
-    // (*CTRL).o->cmd_uDQ[1] = decoupled_q_axis_voltage;
-
-    // (*CTRL).o->cmd_uAB[0] = MT2A((*CTRL).o->cmd_uDQ[0], (*CTRL).o->cmd_uDQ[1], (*CTRL).s->cosT_compensated_1p5omegaTs, (*CTRL).s->sinT_compensated_1p5omegaTs);
-    // (*CTRL).o->cmd_uAB[1] = MT2B((*CTRL).o->cmd_uDQ[0], (*CTRL).o->cmd_uDQ[1], (*CTRL).s->cosT_compensated_1p5omegaTs, (*CTRL).s->sinT_compensated_1p5omegaTs);
-
-    /* Torque Part */ 
-    CTRL_1.i->cmd_iDQ[0] = - 0.5 * debug_2.set_id_command;
-    CTRL_1.i->cmd_iDQ[1] = - 0.5 * debug_2.set_iq_command;
+    /* Preserve the final signs of the original manual torque-current mapping. */
+    CTRL_1.i->cmd_iDQ[0] = 0.5 * debug_2.set_id_command;
+    CTRL_1.i->cmd_iDQ[1] = 0.5 * debug_2.set_iq_command;
     CTRL_2.i->cmd_iDQ[0] = 0.5 * debug_2.set_id_command;
     CTRL_2.i->cmd_iDQ[1] = 0.5 * debug_2.set_iq_command;
 
-    // (*CTRL).i->theta_d_elec
-    if(pseudo_Encoder)
-    {
-        (*CTRL).s->cosT = cos(debug_2.Overwrite_theta_d);
-        (*CTRL).s->sinT = sin(debug_2.Overwrite_theta_d);
+    if (BOOL_CurrentProfileGenerator){
+        CurrentProfileGenerator_SetLoopEnable(&my_gen, 1, 0);
+        /* Share one sample between axes; advance my_gen by CL_TS once. */
+        CurrentProfileGenerator_Update(&my_gen, &A1_id, &A1_iq, &A1_ix, &A1_iy,
+                                       my_gen.id_iq_amplitudes, my_gen.num_idiq_amplitudes,
+                                       my_gen.ix_amplitudes, my_gen.num_ix_amplitudes,
+                                       my_gen.iy_amplitudes, my_gen.num_iy_amplitudes,
+                                       "iab", 1);
+        A2_id = A1_id;
+        A2_iq = A1_iq;
+        A2_ix = A1_ix;
+        A2_iy = A1_iy;
+        CTRL_1.i->cmd_iDQ[0] = -(A1_ix + B1_id);
+        CTRL_1.i->cmd_iDQ[1] = -(A1_iy + B1_iq);
+        CTRL_2.i->cmd_iDQ[0] = A2_ix + B2_id;
+        CTRL_2.i->cmd_iDQ[1] = A2_iy + B2_iq;
+        YZK_CTRL.CMD_I_alpha_1 = A1_id + B1_ix;
+        YZK_CTRL.CMD_I_beta_1 = A1_iq + B1_iy;
+        YZK_CTRL.CMD_I_alpha_2 = A2_id + B2_ix;
+        YZK_CTRL.CMD_I_beta_2 = A2_iq + B2_iy;
     }
-    else if(YZK_CTRL.varTheta < M_PI || YZK_CTRL.varTheta > -M_PI)
-    {
-        (*CTRL).s->cosT = cos(YZK_CTRL.varTheta);
-        (*CTRL).s->sinT = sin(YZK_CTRL.varTheta);
-    }
-    
-    if(BOOL_CurrentProfileGenerator){
-        // 执行四次 Update 并保存中间结果：
-        // A1,A2 = iab 平面 (rotation=1) 对应 axis1, axis2
-        // B1,B2 = idq 平面 (rotation=-1) 对应 axis1, axis2
-        {
+    yzk_common_ready = TRUE;
+}
 
-            CurrentProfileGenerator_SetLoopEnable(&my_gen, 1, 0);
-            // iab plane for axis1, axis2 (advances generator each call)
-            CurrentProfileGenerator_Update(&my_gen, &A1_id, &A1_iq, &A1_ix, &A1_iy,
-                                           my_gen.id_iq_amplitudes, my_gen.num_idiq_amplitudes,
-                                           my_gen.ix_amplitudes, my_gen.num_ix_amplitudes,
-                                           my_gen.iy_amplitudes, my_gen.num_iy_amplitudes,
-                                           "iab", 1);
-            CurrentProfileGenerator_Update(&my_gen, &A2_id, &A2_iq, &A2_ix, &A2_iy,
-                                           my_gen.id_iq_amplitudes, my_gen.num_idiq_amplitudes,
-                                           my_gen.ix_amplitudes, my_gen.num_ix_amplitudes,
-                                           my_gen.iy_amplitudes, my_gen.num_iy_amplitudes,
-                                           "iab", 1);
-
-            // idq plane for axis1, axis2 (advances generator each call)
-            // CurrentProfileGenerator_Update(&my_gen, &B1_id, &B1_iq, &B1_ix, &B1_iy,
-            //                                my_gen.id_iq_amplitudes, my_gen.num_idiq_amplitudes,
-            //                                my_gen.ix_amplitudes, my_gen.num_ix_amplitudes,
-            //                                my_gen.iy_amplitudes, my_gen.num_iy_amplitudes,
-            //                                "idq", 1);
-            // CurrentProfileGenerator_Update(&my_gen, &B2_id, &B2_iq, &B2_ix, &B2_iy,
-            //                                my_gen.id_iq_amplitudes, my_gen.num_idiq_amplitudes,
-            //                                my_gen.ix_amplitudes, my_gen.num_ix_amplitudes,
-            //                                my_gen.iy_amplitudes, my_gen.num_iy_amplitudes,
-            //                                "idq", 1);
-
-            // 合并输出并写回目标（映射按原有注释）
-            // axis1
-            CTRL_1.i->cmd_iDQ[0] = A1_ix + B1_id;
-            CTRL_1.i->cmd_iDQ[1] = A1_iy + B1_iq;
-            YZK_CTRL.CMD_I_alpha_1 = A1_id + B1_ix;
-            YZK_CTRL.CMD_I_beta_1 = A1_iq + B1_iy;
-
-            // axis2
-            CTRL_2.i->cmd_iDQ[0] = A2_ix + B2_id;
-            CTRL_2.i->cmd_iDQ[1] = A2_iy + B2_iq;
-            YZK_CTRL.CMD_I_alpha_2 = A2_id + B2_ix;
-            YZK_CTRL.CMD_I_beta_2 = A2_iq + B2_iy;
-        }
-    }
-    // 出图代码 不用于控制 //
-    // YZK_CTRL.CMD_I_alpha_1 = (CMD_I_x_1 * cos(YZK_CTRL.varTheta) + CMD_I_y_1 * sin(YZK_CTRL.varTheta));
-    // YZK_CTRL.CMD_I_beta_1  = ( - CMD_I_x_1 * sin(YZK_CTRL.varTheta) + CMD_I_y_1 * cos(YZK_CTRL.varTheta));
-    // YZK_CTRL.CMD_I_alpha_2 = (CMD_I_x_2 * cos(YZK_CTRL.varTheta) + CMD_I_y_2 * sin(YZK_CTRL.varTheta));
-    // YZK_CTRL.CMD_I_beta_2  = ( - CMD_I_x_2 * sin(YZK_CTRL.varTheta) + CMD_I_y_2 * cos(YZK_CTRL.varTheta));
-    // 出图代码 不用于控制 //
-
-    CTRL_1.i->cmd_iDQ[0] = - CTRL_1.i->cmd_iDQ[0];
-    CTRL_1.i->cmd_iDQ[1] = - CTRL_1.i->cmd_iDQ[1];
-    CTRL_2.i->cmd_iDQ[0] = CTRL_2.i->cmd_iDQ[0];
-    CTRL_2.i->cmd_iDQ[1] = CTRL_2.i->cmd_iDQ[1];
-    // CTRL_1.i->cmd_iDQ[0] = I_DQ[0];
-    // CTRL_1.i->cmd_iDQ[1] = I_DQ[1];
-    // if( asdhkjfg <-10){
-    //     if(asdhkjfg >-20){
-    //         CTRL->timebase_counter=0;
-    //         asdhkjfg = -100;
-    //     }
-    //     CTRL_2.i->cmd_iDQ[0] = I_DQ[0] * cos(  CTRL->timebase*0.2*2*M_PI) + I_DQ[1] * sin( CTRL->timebase*0.2*2*M_PI);
-    //     CTRL_2.i->cmd_iDQ[1] = I_DQ[0] * (-sin( CTRL->timebase*0.2*2*M_PI)) + I_DQ[1] * cos( CTRL->timebase*0.2*2*M_PI);
-    // }else{
-    //     CTRL_2.i->cmd_iDQ[0] = I_DQ[0] * cos(  asdhkjfg * M_PI / 180) + I_DQ[1] * sin( asdhkjfg * M_PI / 180);
-    //     CTRL_2.i->cmd_iDQ[1] = I_DQ[0] * (-sin( asdhkjfg * M_PI / 180)) + I_DQ[1] * cos( asdhkjfg * M_PI / 180);
-    // }
-
-    // CTRL_1.i->cmd_iDQ[0] = I_wgtrsgfbjhgx[0];
-    // CTRL_1.i->cmd_iDQ[1] = I_wgtrsgfbjhgx[1];
-    // CTRL_2.i->cmd_iDQ[0] = I_wgtrsgfbjhgx[2];
-    // CTRL_2.i->cmd_iDQ[1] = I_wgtrsgfbjhgx[3];
-
+void YZK_ControlAxis1(void){
+    /* Update only axis 1 feedback, PI history and voltage outputs. */
+    CTRL_1.s->cosT = yzk_control_cos;
+    CTRL_1.s->sinT = yzk_control_sin;
     CTRL_1.o->cmd_iAB[0] = MT2A(CTRL_1.i->cmd_iDQ[0], CTRL_1.i->cmd_iDQ[1], CTRL_1.s->cosT, CTRL_1.s->sinT);
     CTRL_1.o->cmd_iAB[1] = MT2B(CTRL_1.i->cmd_iDQ[0], CTRL_1.i->cmd_iDQ[1], CTRL_1.s->cosT, CTRL_1.s->sinT);
-    CTRL_2.o->cmd_iAB[0] = MT2A(CTRL_2.i->cmd_iDQ[0], CTRL_2.i->cmd_iDQ[1], CTRL_2.s->cosT, CTRL_2.s->sinT);
-    CTRL_2.o->cmd_iAB[1] = MT2B(CTRL_2.i->cmd_iDQ[0], CTRL_2.i->cmd_iDQ[1], CTRL_2.s->cosT, CTRL_2.s->sinT);
-
     CTRL_1.i->iDQ[0] = AB2M(CTRL_1.i->iAB[0], CTRL_1.i->iAB[1], CTRL_1.s->cosT, CTRL_1.s->sinT);
     CTRL_1.i->iDQ[1] = AB2T(CTRL_1.i->iAB[0], CTRL_1.i->iAB[1], CTRL_1.s->cosT, CTRL_1.s->sinT);
+    YZK_CTRL.Err_I_alpha_1 = CTRL_1.o->cmd_iAB[0] + YZK_CTRL.CMD_I_alpha_1 - CTRL_1.i->iAB[0];
+    YZK_CTRL.Err_I_beta_1  = CTRL_1.o->cmd_iAB[1] + YZK_CTRL.CMD_I_beta_1 - CTRL_1.i->iAB[1];
+
+    /* 电流环 */
+    YZK_CTRL.Out_alpha_KI_1 = YZK_CTRL.pids.Ki_CODE_alpha_1 * YZK_CTRL.Err_I_alpha_1;
+
+    if(YZK_CTRL.Out_alpha_KI_1 > YZK_CTRL.pids.OutLimit_alphaKI_1)       YZK_CTRL.Out_alpha_KI_1 = YZK_CTRL.pids.OutLimit_alphaKI_1;
+    else if(YZK_CTRL.Out_alpha_KI_1 < - YZK_CTRL.pids.OutLimit_alphaKI_1) YZK_CTRL.Out_alpha_KI_1 = -YZK_CTRL.pids.OutLimit_alphaKI_1;
+
+    YZK_CTRL.Out_alpha_1 = YZK_CTRL.OutPrev_alpha_1 + YZK_CTRL.pids.Kp_alpha_1 * ( YZK_CTRL.Err_I_alpha_1 - YZK_CTRL.prev_error_I_alpha_1 ) \
+    + YZK_CTRL.Out_alpha_KI_1;
+
+    if(YZK_CTRL.Out_alpha_1 > YZK_CTRL.pids.OutLimit_1)       YZK_CTRL.Out_alpha_1 = YZK_CTRL.pids.OutLimit_1;
+    else if(YZK_CTRL.Out_alpha_1 < - YZK_CTRL.pids.OutLimit_1) YZK_CTRL.Out_alpha_1 = -YZK_CTRL.pids.OutLimit_1;
+
+    YZK_CTRL.prev_error_I_alpha_1 = YZK_CTRL.Err_I_alpha_1;
+    YZK_CTRL.OutPrev_alpha_1 = YZK_CTRL.Out_alpha_1;
+    YZK_CTRL.CMD_U_alpha_1 = YZK_CTRL.Out_alpha_1;
+
+    CTRL_1.o->cmd_uAB_to_inverter[0] = YZK_CTRL.CMD_U_alpha_1;
+
+    YZK_CTRL.Out_beta_KI_1 = YZK_CTRL.pids.Ki_CODE_beta_1 * YZK_CTRL.Err_I_beta_1;
+
+    if(YZK_CTRL.Out_beta_KI_1 > YZK_CTRL.pids.OutLimit_betaKI_1)       YZK_CTRL.Out_beta_KI_1 = YZK_CTRL.pids.OutLimit_betaKI_1;
+    else if(YZK_CTRL.Out_beta_KI_1 < - YZK_CTRL.pids.OutLimit_betaKI_1) YZK_CTRL.Out_beta_KI_1 = -YZK_CTRL.pids.OutLimit_betaKI_1;
+
+    YZK_CTRL.Out_beta_1 = YZK_CTRL.OutPrev_beta_1 + YZK_CTRL.pids.Kp_beta_1 * ( YZK_CTRL.Err_I_beta_1 - YZK_CTRL.prev_error_I_beta_1 ) \
+    + YZK_CTRL.Out_beta_KI_1;
+
+    if(YZK_CTRL.Out_beta_1 > YZK_CTRL.pids.OutLimit_1)       YZK_CTRL.Out_beta_1 = YZK_CTRL.pids.OutLimit_1;
+    else if(YZK_CTRL.Out_beta_1 < - YZK_CTRL.pids.OutLimit_1) YZK_CTRL.Out_beta_1 = -YZK_CTRL.pids.OutLimit_1;
+
+    YZK_CTRL.prev_error_I_beta_1 = YZK_CTRL.Err_I_beta_1;
+    YZK_CTRL.OutPrev_beta_1 = YZK_CTRL.Out_beta_1;
+    YZK_CTRL.CMD_U_beta_1 = YZK_CTRL.Out_beta_1;
+
+    CTRL_1.o->cmd_uAB_to_inverter[1] = YZK_CTRL.CMD_U_beta_1;
+    YZK_CTRL.dc_bus_utilization_ratio_1 = DC_BUS_VOLTAGE_INVERSE_1 * sqrtf( YZK_CTRL.CMD_U_alpha_1
+                                                                        * YZK_CTRL.CMD_U_alpha_1
+                                                                        + YZK_CTRL.CMD_U_beta_1
+                                                                        * YZK_CTRL.CMD_U_beta_1 );
+    yzk_controlled_axes |= 1U;
+}
+
+void YZK_ControlAxis2(void){
+    /* Update only axis 2 feedback, PI history and voltage outputs. */
+    CTRL_2.s->cosT = yzk_control_cos;
+    CTRL_2.s->sinT = yzk_control_sin;
+    CTRL_2.o->cmd_iAB[0] = MT2A(CTRL_2.i->cmd_iDQ[0], CTRL_2.i->cmd_iDQ[1], CTRL_2.s->cosT, CTRL_2.s->sinT);
+    CTRL_2.o->cmd_iAB[1] = MT2B(CTRL_2.i->cmd_iDQ[0], CTRL_2.i->cmd_iDQ[1], CTRL_2.s->cosT, CTRL_2.s->sinT);
     CTRL_2.i->iDQ[0] = AB2M(CTRL_2.i->iAB[0], CTRL_2.i->iAB[1], CTRL_2.s->cosT, CTRL_2.s->sinT);
     CTRL_2.i->iDQ[1] = AB2T(CTRL_2.i->iAB[0], CTRL_2.i->iAB[1], CTRL_2.s->cosT, CTRL_2.s->sinT);
-    
-    I_DQ[0] = - 0.5 * (CTRL_2.i->iDQ[0] - CTRL_1.i->iDQ[0]);
-    I_DQ[1] = - 0.5 * (CTRL_2.i->iDQ[1] - CTRL_1.i->iDQ[1]);
-    // YZK_CTRL.CMD_I_alpha_1 = I_ampa;
-    // YZK_CTRL.CMD_I_beta_1 = I_ampb;
-    // YZK_CTRL.CMD_I_alpha_2 = I_ampc;
-    // YZK_CTRL.CMD_I_beta_2 = I_ampd;
-    
-    CMD_I_x_1 = cos(YZK_CTRL.varTheta) * YZK_CTRL.CMD_I_alpha_1 - sin(YZK_CTRL.varTheta) * YZK_CTRL.CMD_I_beta_1;
-    CMD_I_y_1 = sin(YZK_CTRL.varTheta) * YZK_CTRL.CMD_I_alpha_1 + cos(YZK_CTRL.varTheta) * YZK_CTRL.CMD_I_beta_1;
+    YZK_CTRL.Err_I_alpha_2 = CTRL_2.o->cmd_iAB[0] + YZK_CTRL.CMD_I_alpha_2 - CTRL_2.i->iAB[0];
+    YZK_CTRL.Err_I_beta_2  = CTRL_2.o->cmd_iAB[1] + YZK_CTRL.CMD_I_beta_2 - CTRL_2.i->iAB[1];
 
+    /* 电流环 */
+    YZK_CTRL.Out_alpha_KI_2 = YZK_CTRL.pids.Ki_CODE_alpha_2 * YZK_CTRL.Err_I_alpha_2;
+
+    if(YZK_CTRL.Out_alpha_KI_2 > YZK_CTRL.pids.OutLimit_alphaKI_2)       YZK_CTRL.Out_alpha_KI_2 = YZK_CTRL.pids.OutLimit_alphaKI_2;
+    else if(YZK_CTRL.Out_alpha_KI_2 < - YZK_CTRL.pids.OutLimit_alphaKI_2) YZK_CTRL.Out_alpha_KI_2 = -YZK_CTRL.pids.OutLimit_alphaKI_2;
+
+    YZK_CTRL.Out_alpha_2 = YZK_CTRL.OutPrev_alpha_2 + YZK_CTRL.pids.Kp_alpha_2 * ( YZK_CTRL.Err_I_alpha_2 - YZK_CTRL.prev_error_I_alpha_2 ) \
+    + YZK_CTRL.Out_alpha_KI_2;
+
+    if(YZK_CTRL.Out_alpha_2 > YZK_CTRL.pids.OutLimit_2)       YZK_CTRL.Out_alpha_2 = YZK_CTRL.pids.OutLimit_2;
+    else if(YZK_CTRL.Out_alpha_2 < - YZK_CTRL.pids.OutLimit_2) YZK_CTRL.Out_alpha_2 = -YZK_CTRL.pids.OutLimit_2;
+
+    YZK_CTRL.prev_error_I_alpha_2 = YZK_CTRL.Err_I_alpha_2;
+    YZK_CTRL.OutPrev_alpha_2 = YZK_CTRL.Out_alpha_2;
+    YZK_CTRL.CMD_U_alpha_2 = YZK_CTRL.Out_alpha_2;
+
+    CTRL_2.o->cmd_uAB_to_inverter[0] = YZK_CTRL.CMD_U_alpha_2;
+
+    YZK_CTRL.Out_beta_KI_2 = YZK_CTRL.pids.Ki_CODE_beta_2 * YZK_CTRL.Err_I_beta_2;
+
+    if(YZK_CTRL.Out_beta_KI_2 > YZK_CTRL.pids.OutLimit_betaKI_2)       YZK_CTRL.Out_beta_KI_2 = YZK_CTRL.pids.OutLimit_betaKI_2;
+    else if(YZK_CTRL.Out_beta_KI_2 < - YZK_CTRL.pids.OutLimit_betaKI_2) YZK_CTRL.Out_beta_KI_2 = -YZK_CTRL.pids.OutLimit_betaKI_2;
+
+    YZK_CTRL.Out_beta_2 = YZK_CTRL.OutPrev_beta_2 + YZK_CTRL.pids.Kp_beta_2 * ( YZK_CTRL.Err_I_beta_2 - YZK_CTRL.prev_error_I_beta_2 ) \
+    + YZK_CTRL.Out_beta_KI_2;
+
+    if(YZK_CTRL.Out_beta_2 > YZK_CTRL.pids.OutLimit_2)       YZK_CTRL.Out_beta_2 = YZK_CTRL.pids.OutLimit_2;
+    else if(YZK_CTRL.Out_beta_2 < - YZK_CTRL.pids.OutLimit_2) YZK_CTRL.Out_beta_2 = -YZK_CTRL.pids.OutLimit_2;
+
+    YZK_CTRL.prev_error_I_beta_2 = YZK_CTRL.Err_I_beta_2;
+    YZK_CTRL.OutPrev_beta_2 = YZK_CTRL.Out_beta_2;
+    YZK_CTRL.CMD_U_beta_2 = YZK_CTRL.Out_beta_2;
+
+    CTRL_2.o->cmd_uAB_to_inverter[1] = YZK_CTRL.CMD_U_beta_2;
+    YZK_CTRL.dc_bus_utilization_ratio_2 = DC_BUS_VOLTAGE_INVERSE_2 * sqrtf( YZK_CTRL.CMD_U_alpha_2
+                                                                        * YZK_CTRL.CMD_U_alpha_2
+                                                                        + YZK_CTRL.CMD_U_beta_2
+                                                                        * YZK_CTRL.CMD_U_beta_2 );
+    yzk_controlled_axes |= 2U;
+}
+
+void YZK_EndControlPeriod(void){
+    if (yzk_controlled_axes == 0) return;
+
+    /* After PWM writes: active-axis feedback now belongs to the current period. */
+    I_DQ[0] = -0.5 * (CTRL_2.i->iDQ[0] - CTRL_1.i->iDQ[0]);
+    I_DQ[1] = -0.5 * (CTRL_2.i->iDQ[1] - CTRL_1.i->iDQ[1]);
+    CMD_I_x_1 = yzk_position_cos * YZK_CTRL.CMD_I_alpha_1 - yzk_position_sin * YZK_CTRL.CMD_I_beta_1;
+    CMD_I_y_1 = yzk_position_sin * YZK_CTRL.CMD_I_alpha_1 + yzk_position_cos * YZK_CTRL.CMD_I_beta_1;
+    /* Preserve DAC mapping: I_x/I_y are command copies, not measured currents. */
     I_x = CMD_I_x_1;
     I_y = CMD_I_y_1;
-    // I_x = cos(YZK_CTRL.varTheta) * 0.5 * (CTRL_1.i->iAB[0] - CTRL_2.i->iAB[0]) - sin(YZK_CTRL.varTheta) * 0.5* (CTRL_1.i->iAB[1] + CTRL_2.i->iAB[1]);
-    // I_y = sin(YZK_CTRL.varTheta) * 0.5 * (CTRL_1.i->iAB[0] + CTRL_2.i->iAB[0]) + cos(YZK_CTRL.varTheta) * 0.5* (CTRL_1.i->iAB[1] + CTRL_2.i->iAB[1]);
-    
-    if(axisCnt == 0)
-    {   
-        YZK_CTRL.CMD_I_alpha_1 = YZK_CTRL.CMD_I_alpha_1;
-        YZK_CTRL.CMD_I_beta_1 = YZK_CTRL.CMD_I_beta_1;
-
-        // YZK_CTRL.CMD_I_alpha_1 = I_ampa * cos(2 * F_freq_1 * M_PI * CTRL->timebase) * cos(virtual_angle * M_PI);
-        // YZK_CTRL.CMD_I_beta_1 = I_ampb * sin(2 * F_freq_2 * M_PI * CTRL->timebase) * sin(virtual_angle * M_PI);
-        
-        // YZK_CTRL.CMD_I_alpha_1 = I_ampa * cos(2 * F_freq_1 * M_PI * CTRL->timebase);
-        // YZK_CTRL.CMD_I_beta_1 = I_ampb * sin(2 * F_freq_2 * M_PI * CTRL->timebase);
-
-        YZK_CTRL.Err_I_alpha_1 = CTRL_1.o->cmd_iAB[0] + YZK_CTRL.CMD_I_alpha_1 - CTRL_1.i->iAB[0];
-        YZK_CTRL.Err_I_beta_1  = CTRL_1.o->cmd_iAB[1] + YZK_CTRL.CMD_I_beta_1 - CTRL_1.i->iAB[1];
-        
-        _lpf(YZK_CTRL.Err_I_alpha_1, YZK_CTRL.prev_error_I_alpha_1, 12513.27);
-        _lpf(YZK_CTRL.Err_I_beta_1, YZK_CTRL.prev_error_I_beta_1, 12513.27);
-
-        /* 电流环 */
-        YZK_CTRL.Out_alpha_KI_1 = YZK_CTRL.pids.Ki_CODE_alpha_1 * YZK_CTRL.Err_I_alpha_1;
-
-        if(YZK_CTRL.Out_alpha_KI_1 > YZK_CTRL.pids.OutLimit_alphaKI_1)       YZK_CTRL.Out_alpha_KI_1 = YZK_CTRL.pids.OutLimit_alphaKI_1;
-        else if(YZK_CTRL.Out_alpha_KI_1 < - YZK_CTRL.pids.OutLimit_alphaKI_1) YZK_CTRL.Out_alpha_KI_1 = -YZK_CTRL.pids.OutLimit_alphaKI_1;
-
-        YZK_CTRL.Out_alpha_1 = YZK_CTRL.OutPrev_alpha_1 + YZK_CTRL.pids.Kp_alpha_1 * ( YZK_CTRL.Err_I_alpha_1 - YZK_CTRL.prev_error_I_alpha_1 ) \
-        + YZK_CTRL.Out_alpha_KI_1;
-
-        if(YZK_CTRL.Out_alpha_1 > YZK_CTRL.pids.OutLimit_1)       YZK_CTRL.Out_alpha_1 = YZK_CTRL.pids.OutLimit_1;
-        else if(YZK_CTRL.Out_alpha_1 < - YZK_CTRL.pids.OutLimit_1) YZK_CTRL.Out_alpha_1 = -YZK_CTRL.pids.OutLimit_1;
-
-        YZK_CTRL.prev_error_I_alpha_1 = YZK_CTRL.Err_I_alpha_1;
-        YZK_CTRL.OutPrev_alpha_1 = YZK_CTRL.Out_alpha_1;
-        YZK_CTRL.CMD_U_alpha_1 = YZK_CTRL.Out_alpha_1;
-        // incremental_PI_YZK(&YZK_CTRL.pids);
-        // YZK_CTRL.CMD_U_alpha = YZK_CTRL.Out;
-
-        CTRL_1.o->cmd_uAB_to_inverter[0] = YZK_CTRL.CMD_U_alpha_1;
-        // CTRL_2.o->cmd_uAB_to_inverter[0] = YZK_CTRL.CMD_U_alpha;
-        // 更新状态
-        YZK_CTRL.prev_error_X_1 = YZK_CTRL.Err_X_1;
-
-        // 6. PI
-        YZK_CTRL.Out_beta_KI_1 = YZK_CTRL.pids.Ki_CODE_beta_1 * YZK_CTRL.Err_I_beta_1;
-
-        if(YZK_CTRL.Out_beta_KI_1 > YZK_CTRL.pids.OutLimit_betaKI_1)       YZK_CTRL.Out_beta_KI_1 = YZK_CTRL.pids.OutLimit_betaKI_1;
-        else if(YZK_CTRL.Out_beta_KI_1 < - YZK_CTRL.pids.OutLimit_betaKI_1) YZK_CTRL.Out_beta_KI_1 = -YZK_CTRL.pids.OutLimit_betaKI_1;
-
-        YZK_CTRL.Out_beta_1 = YZK_CTRL.OutPrev_beta_1 + YZK_CTRL.pids.Kp_beta_1 * ( YZK_CTRL.Err_I_beta_1 - YZK_CTRL.prev_error_I_beta_1 ) \
-        + YZK_CTRL.Out_beta_KI_1;
-
-        if(YZK_CTRL.Out_beta_1 > YZK_CTRL.pids.OutLimit_1)       YZK_CTRL.Out_beta_1 = YZK_CTRL.pids.OutLimit_1;
-        else if(YZK_CTRL.Out_beta_1 < - YZK_CTRL.pids.OutLimit_1) YZK_CTRL.Out_beta_1 = -YZK_CTRL.pids.OutLimit_1;
-
-        YZK_CTRL.prev_error_I_beta_1 = YZK_CTRL.Err_I_beta_1;
-        YZK_CTRL.OutPrev_beta_1 = YZK_CTRL.Out_beta_1;
-        YZK_CTRL.CMD_U_beta_1 = YZK_CTRL.Out_beta_1;
-        // incremental_PI_YZK(&YZK_CTRL.pids);
-        // YZK_CTRL.CMD_U_beta = YZK_CTRL.Out;
-
-        // CTRL_1.o->cmd_uAB_to_inverter[1] = YZK_CTRL.CMD_U_beta;
-        CTRL_1.o->cmd_uAB_to_inverter[1] = YZK_CTRL.CMD_U_beta_1;
-        // 7.更新状态
-        YZK_CTRL.prev_error_Y_1 = YZK_CTRL.Err_Y_1;
-        // return psi_cmd;
-        YZK_CTRL.dc_bus_utilization_ratio_1 = DC_BUS_VOLTAGE_INVERSE_1 * sqrtf( YZK_CTRL.CMD_U_alpha_1
-                                                                            * YZK_CTRL.CMD_U_alpha_1
-                                                                            + YZK_CTRL.CMD_U_beta_1
-                                                                            * YZK_CTRL.CMD_U_beta_1 );
-    }
-    if (axisCnt == 1)
-    {
-        YZK_CTRL.CMD_I_alpha_2 = YZK_CTRL.CMD_I_alpha_2;
-        YZK_CTRL.CMD_I_beta_2 = YZK_CTRL.CMD_I_beta_2;
-
-        // YZK_CTRL.CMD_I_alpha_2 = YZK_CTRL.CMD_I_alpha_2 * cos(  -0.3333333 * M_PI) + YZK_CTRL.CMD_I_beta_2 * sin( -0.3333333 * M_PI);
-        // YZK_CTRL.CMD_I_beta_2 = YZK_CTRL.CMD_I_alpha_2 * (-sin( -0.3333333 * M_PI)) + YZK_CTRL.CMD_I_beta_2 * cos( -0.3333333 * M_PI);
-
-        // YZK_CTRL.CMD_I_alpha_2 = I_ampa * cos(2 * F_freq_1 * M_PI * CTRL->timebase) * cos(virtual_angle * M_PI);
-        // YZK_CTRL.CMD_I_beta_2 = I_ampb * sin(2 * F_freq_2 * M_PI * CTRL->timebase) * sin(virtual_angle * M_PI);
-
-        // YZK_CTRL.CMD_I_alpha_2 = I_ampa * cos(2 * F_freq_1 * M_PI * CTRL->timebase);
-        // YZK_CTRL.CMD_I_beta_2 = I_ampb * sin(2 * F_freq_2 * M_PI * CTRL->timebase);
-
-        YZK_CTRL.Err_I_alpha_2 = CTRL_2.o->cmd_iAB[0] + YZK_CTRL.CMD_I_alpha_2 - CTRL_2.i->iAB[0];
-        YZK_CTRL.Err_I_beta_2  = CTRL_2.o->cmd_iAB[1] + YZK_CTRL.CMD_I_beta_2 - CTRL_2.i->iAB[1];
-
-        _lpf(YZK_CTRL.Err_I_alpha_2, YZK_CTRL.prev_error_I_alpha_2, 12513.27);
-        _lpf(YZK_CTRL.Err_I_beta_2, YZK_CTRL.prev_error_I_beta_2, 12513.27);
-
-        /* 电流环 */
-        YZK_CTRL.Out_alpha_KI_2 = YZK_CTRL.pids.Ki_CODE_alpha_2 * YZK_CTRL.Err_I_alpha_2;
-
-        if(YZK_CTRL.Out_alpha_KI_2 > YZK_CTRL.pids.OutLimit_alphaKI_2)       YZK_CTRL.Out_alpha_KI_2 = YZK_CTRL.pids.OutLimit_alphaKI_2;
-        else if(YZK_CTRL.Out_alpha_KI_2 < - YZK_CTRL.pids.OutLimit_alphaKI_2) YZK_CTRL.Out_alpha_KI_2 = -YZK_CTRL.pids.OutLimit_alphaKI_2;
-
-        YZK_CTRL.Out_alpha_2 = YZK_CTRL.OutPrev_alpha_2 + YZK_CTRL.pids.Kp_alpha_2 * ( YZK_CTRL.Err_I_alpha_2 - YZK_CTRL.prev_error_I_alpha_2 ) \
-        + YZK_CTRL.Out_alpha_KI_2;
-
-        if(YZK_CTRL.Out_alpha_2 > YZK_CTRL.pids.OutLimit_2)       YZK_CTRL.Out_alpha_2 = YZK_CTRL.pids.OutLimit_2;
-        else if(YZK_CTRL.Out_alpha_2 < - YZK_CTRL.pids.OutLimit_2) YZK_CTRL.Out_alpha_2 = -YZK_CTRL.pids.OutLimit_2;
-
-        YZK_CTRL.prev_error_I_alpha_2 = YZK_CTRL.Err_I_alpha_2; 
-        YZK_CTRL.OutPrev_alpha_2 = YZK_CTRL.Out_alpha_2;
-        YZK_CTRL.CMD_U_alpha_2 = YZK_CTRL.Out_alpha_2;
-        // incremental_PI_YZK(&YZK_CTRL.pids);
-        // YZK_CTRL.CMD_U_alpha = YZK_CTRL.Out;
-
-        CTRL_2.o->cmd_uAB_to_inverter[0] = YZK_CTRL.CMD_U_alpha_2;
-        // CTRL_2.o->cmd_uAB_to_inverter[0] = YZK_CTRL.CMD_U_alpha;
-        // 更新状态
-        YZK_CTRL.prev_error_X_2 = YZK_CTRL.Err_X_2;
-
-        // 6. PI
-        YZK_CTRL.Out_beta_KI_2 = YZK_CTRL.pids.Ki_CODE_beta_2 * YZK_CTRL.Err_I_beta_2;
-
-        if(YZK_CTRL.Out_beta_KI_2 > YZK_CTRL.pids.OutLimit_betaKI_2)       YZK_CTRL.Out_beta_KI_2 = YZK_CTRL.pids.OutLimit_betaKI_2;
-        else if(YZK_CTRL.Out_beta_KI_2 < - YZK_CTRL.pids.OutLimit_betaKI_2) YZK_CTRL.Out_beta_KI_2 = -YZK_CTRL.pids.OutLimit_betaKI_2;
-
-        YZK_CTRL.Out_beta_2 = YZK_CTRL.OutPrev_beta_2 + YZK_CTRL.pids.Kp_beta_2 * ( YZK_CTRL.Err_I_beta_2 - YZK_CTRL.prev_error_I_beta_2 ) \
-        + YZK_CTRL.Out_beta_KI_2;
-
-        if(YZK_CTRL.Out_beta_2 > YZK_CTRL.pids.OutLimit_2)       YZK_CTRL.Out_beta_2 = YZK_CTRL.pids.OutLimit_2;
-        else if(YZK_CTRL.Out_beta_2 < - YZK_CTRL.pids.OutLimit_2) YZK_CTRL.Out_beta_2 = -YZK_CTRL.pids.OutLimit_2;
-
-        YZK_CTRL.prev_error_I_beta_2 = YZK_CTRL.Err_I_beta_2;
-        YZK_CTRL.OutPrev_beta_2 = YZK_CTRL.Out_beta_2;
-        YZK_CTRL.CMD_U_beta_2 = YZK_CTRL.Out_beta_2;
-        // incremental_PI_YZK(&YZK_CTRL.pids);
-        // YZK_CTRL.CMD_U_beta = YZK_CTRL.Out;
-
-        // CTRL_1.o->cmd_uAB_to_inverter[1] = YZK_CTRL.CMD_U_beta;
-        CTRL_2.o->cmd_uAB_to_inverter[1] = YZK_CTRL.CMD_U_beta_2;
-        // 7.更新状态
-        YZK_CTRL.prev_error_Y_2 = YZK_CTRL.Err_Y_2;
-        // return psi_cmd;
-        YZK_CTRL.dc_bus_utilization_ratio_2 = DC_BUS_VOLTAGE_INVERSE_2 * sqrtf( YZK_CTRL.CMD_U_alpha_2
-                                                                            * YZK_CTRL.CMD_U_alpha_2
-                                                                            + YZK_CTRL.CMD_U_beta_2
-                                                                            * YZK_CTRL.CMD_U_beta_2 );
-    }
-    if (CurrentProfileGenerator_IsCompleted(&my_gen)) {
-             // 测试完成，可以停止或重置
-             CurrentProfileGenerator_Reset(&my_gen);  // 重新开始
-    }
+    /* The generator handles completion/restart according to auto_restart. */
 }
 
 // // IIR

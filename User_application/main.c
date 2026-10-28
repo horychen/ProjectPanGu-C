@@ -1,4 +1,5 @@
 #include "All_Definition.h"
+void main_adc_measurement(void);
 st_axis Axis_1, *Axis;
 extern bool run_enable_from_PC;
 /* 临时修改 */
@@ -91,7 +92,7 @@ void main(void){
     init_d_sim();      // do this only once here
     init_debug();      // do this only once here
     init_debug_2();    // do this only once here
-    init_experiment(); // 控制器结构体初始化（同实验）
+    // axis_basic_setup initializes each controller after its pointers are bound.
     get_bezier_points(); // for testing Cury the leg trajectgory tracking 
     for (axisCnt = 0; axisCnt < NUMBER_OF_AXES; axisCnt++){
         get_Axis_CTRL_pointers
@@ -235,7 +236,10 @@ void main_measurement(){
     #if WHO_IS_USER == USER_YZK
         // measurement_displacement_count();
         // measurement_displacement_count_optical_sensor();
-        main_adc_measurement();
+        // Shared displacement voltages must be converted once, before mode 7 scales them.
+        if (axisCnt == 0 || use_first_set_three_phase == 2){
+            main_adc_measurement();
+        }
     #endif
     CTRL->i->varOmega     = CTRL->enc->varOmega;
     CTRL->i->theta_d_elec = CTRL->enc->theta_d_elec;
@@ -617,6 +621,10 @@ Uint64 EPWM1IntCount = 0;
 __interrupt void EPWM1ISR(void){
     EPWM1IntCount += 1;
 
+    #if WHO_IS_USER == USER_YZK
+        YZK_BeginControlPeriod();
+    #endif
+
     #if USE_ECAP_CEVT2_INTERRUPT == 1
         CAP.password_isr_nesting = 178; // only if you can stop EPWM ISR, or else you won't know the value of password_isr_nesting.
         /* Step 1. [eCAP] Set the global priority */
@@ -703,6 +711,10 @@ __interrupt void EPWM1ISR(void){
         /* Step 6. [eCAP] Restore the PIEIERx register */
         PieCtrlRegs.PIEIER4.all = TempPIEIER4;
         CAP.password_isr_nesting = 0;
+    #endif
+
+    #if WHO_IS_USER == USER_YZK
+        YZK_EndControlPeriod();
     #endif
 
     /* Step 7. [ePWM] Exit EPWM1 ISR */
@@ -1619,11 +1631,14 @@ void read_count_from_cpu02_dsp_cores_2()
         //            position_count_CAN_ID0x03_fromCPU2 = Read.CAN_position_count_ID0x03;
         IPCRtoLFlagAcknowledge(IPC_FLAG11);
 
-        // CAN encoder convert to motor built-in encoder
-        deg_four_bar_map_motor_encoder_angle = get_motorpos(position_count_CAN_ID0x03_fromCPU2 * 0.00274658203125); // 1/131072.0*360.0
-        // deg_four_bar_map_motor_encoder_angle = lookup(position_count_CAN_ID0x03_fromCPU2 * 0.00274658203125, &ZJL_table);
-        rad_four_bar_map_motor_encoder_angle = deg_four_bar_map_motor_encoder_angle * 0.017453292519943295;
-        cnt_four_bar_map_motor_encoder_angle = deg_four_bar_map_motor_encoder_angle * 23301.68888888889;
+        // Only the non-SCI feedback path uses the four-bar position mapping.
+        if (!bool_use_SCI_encoder){
+            // CAN encoder convert to motor built-in encoder
+            deg_four_bar_map_motor_encoder_angle = get_motorpos(position_count_CAN_ID0x03_fromCPU2 * 0.00274658203125); // 1/131072.0*360.0
+            // deg_four_bar_map_motor_encoder_angle = lookup(position_count_CAN_ID0x03_fromCPU2 * 0.00274658203125, &ZJL_table);
+            rad_four_bar_map_motor_encoder_angle = deg_four_bar_map_motor_encoder_angle * 0.017453292519943295;
+            cnt_four_bar_map_motor_encoder_angle = deg_four_bar_map_motor_encoder_angle * 23301.68888888889;
+        }
     }
     else
     {

@@ -42,7 +42,7 @@ typedef struct {
 struct YZK_2025_TIA_CTRL{
     /* TEST*/
     REAL id_iq_amps[3];
-    REAL ix_amps[3];
+    REAL ix_amps[5];
     REAL iy_amps[3];
 
     /* XY方向，位置环 */
@@ -192,7 +192,12 @@ extern struct YZK_2025_TIA_CTRL YZK_CTRL;
 
 /* 悬浮控制函数 */
 // void suspension_p4ps5_PD_Yaxis();
-void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos);
+/* Call Begin/End once per EPWM1 interrupt; mode 7 prepares common data lazily. */
+void YZK_BeginControlPeriod(void);
+void YZK_UpdateCommon(void);
+void YZK_ControlAxis1(void);
+void YZK_ControlAxis2(void);
+void YZK_EndControlPeriod(void);
 // extern struct YZK_CTRL;
 // extern LowPassFilter *YZK_LPF;
 // extern st_pid_regulator *YZK_PID;
@@ -202,8 +207,8 @@ void suspension_p4ps5_PD_doubleaxis(REAL X_Pos, REAL Y_Pos);
 
 // void _IIR_lpf(biquad_t *f_out, float fs, float fc, float Q);
 // REAL biquad_process(biquad_t *f, float x);
-// void biquad_init(biquad_t *f, float b0, float b1, float b2, float a1, float a2);
-// void filters_init(void);
+void biquad_init(biquad_t *f, REAL b0, REAL b1, REAL b2, REAL a1, REAL a2);
+void filters_init(void);
 void init_YZK_ALL();
 
 /* ===== 电流轮廓生成器 (Current Profile Generator) ===== */

@@ -1005,9 +1005,12 @@ int  main_switch(long mode_select){
         break;
     case MODE_SELECT_SUSPENSION_CONTROl:  //7
         #if WHO_IS_USER == USER_YZK
-            // suspension_p4ps5_PD_Xaxis(YZK_CTRL.disFbk_X);
-            suspension_p4ps5_PD_doubleaxis(YZK_CTRL.disFbk_X, YZK_CTRL.disFbk_Y); //程序不知道怎么运行 这个很重要
-            // yzkdebug++;
+            YZK_UpdateCommon();
+            if (axisCnt == 0){
+                YZK_ControlAxis1();
+            }else if (axisCnt == 1){
+                YZK_ControlAxis2();
+            }
         #endif
         break;
     case MODE_SELECT_FOC: // 3
