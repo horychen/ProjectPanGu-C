@@ -169,6 +169,109 @@ int16 bool_CL_tuned = FALSE;
 int16 bool_VL_tuned = FALSE;
 int16 bool_PL_tuned = FALSE;
 
+int16 comm_excite_phase = 0;
+REAL  comm_R_eq[3]       = {0.0, 0.0, 0.0};
+REAL  comm_drop[3]       = {0.0, 0.0, 0.0};
+REAL  comm_kq[3]         = {0.0, 0.0, 0.0};
+REAL  comm_ratio_nm[3]   = {0.0, 0.0, 0.0};
+int16 comm_done_mask     = 0;
+REAL  comm_R_phase[3]    = {0.0, 0.0, 0.0};
+REAL  comm_ratio_pred[3] = {0.0, 0.0, 0.0};
+
+/* Solve Ra,Rb,Rc from R_eq[k] = 2/3*(Rk + Rm*Rn/(Rm+Rn)) by fixed-point iteration (contraction, converges fast). */
+static void COMM_solve_phase_R(void){
+    int it, k;
+    REAL X[3], Y[3];
+    for(k=0;k<3;++k) X[k] = comm_R_eq[k];
+    for(it=0;it<50;++it){
+        for(k=0;k<3;++k){
+            REAL Rm = X[(k+1)%3], Rn = X[(k+2)%3];
+            Y[k] = 1.5*comm_R_eq[k] - Rm*Rn/(Rm+Rn);
+        }
+        for(k=0;k<3;++k) X[k] = Y[k];
+    }
+    for(k=0;k<3;++k){
+        comm_R_phase[k]    = X[k];
+        comm_ratio_pred[k] = X[(k+2)%3] / X[(k+1)%3];
+    }
+}
+
+/* ---------- inductance step test along phase k ---------- */
+REAL  comm_L_step_ratio   = 0.5;
+REAL  comm_L_dU[3]        = {0.0, 0.0, 0.0};
+REAL  comm_L_I0[3]        = {0.0, 0.0, 0.0};
+REAL  comm_L_eff[3]       = {0.0, 0.0, 0.0};
+REAL  comm_L_Rfit[3]      = {0.0, 0.0, 0.0};
+REAL  comm_L_a[3]         = {0.0, 0.0, 0.0};
+REAL  comm_L_pos0[3][2]   = {{0.0,0.0},{0.0,0.0},{0.0,0.0}};
+REAL  comm_L_pos1[3][2]   = {{0.0,0.0},{0.0,0.0},{0.0,0.0}};
+REAL  comm_L_theta_deg[3] = {0.0, 0.0, 0.0};
+REAL  comm_L_i_save[3][COMM_IV_SIZE_L1];  /* raw step data per k, survives init_COMM (zero-init by C runtime) */
+REAL  comm_L_io_save[3][COMM_IV_SIZE_L1];
+int16 comm_L_done_mask    = 0;
+REAL  comm_L_mat[2][2]    = {{0.0,0.0},{0.0,0.0}};
+REAL  comm_L_mean = 0.0, comm_L_max = 0.0, comm_L_min = 0.0;
+REAL  comm_L_aniso = 0.0, comm_L_axis_min_deg = 0.0, comm_L_resid = 0.0;
+
+/* excitation direction latched by COMM_resistanceId (v1) and reused by COMM_inductanceId */
+static int16 comm_v1_ex_k = 0;
+static REAL  comm_v1_ex_c = 1.0, comm_v1_ex_s = 0.0;
+
+/* y = p1*x1 + p2*x2 + p0, least squares over n points (variables centered -> 2x2 solve). Returns 1 if singular. */
+static int ls2c(int n, const REAL y[], const REAL x1[], const REAL x2[], REAL *p1, REAL *p2){
+    int i;
+    REAL my=0, m1=0, m2=0, s11=0, s12=0, s22=0, s1y=0, s2y=0, det;
+    for(i=0;i<n;++i){ my+=y[i]; m1+=x1[i]; m2+=x2[i]; }
+    my/=n; m1/=n; m2/=n;
+    for(i=0;i<n;++i){
+        REAL a=x1[i]-m1, b=x2[i]-m2, c=y[i]-my;
+        s11+=a*a; s12+=a*b; s22+=b*b; s1y+=a*c; s2y+=b*c;
+    }
+    det = s11*s22 - s12*s12;
+    if(fabsf(det) < 1e-12*(s11*s22+1e-20)){ *p1=0; *p2=0; return 1; }
+    *p1 = ( s22*s1y - s12*s2y)/det;
+    *p2 = (-s12*s1y + s11*s2y)/det;
+    return 0;
+}
+
+/* Gamma = L^-1 from three directions a_k = k*120deg:
+   Gamma_kk = g0 + C cos2a + S sin2a,  Gamma_ok = -C sin2a + S cos2a   (6 eqs, 3 unknowns) */
+static void COMM_solve_L_matrix(void){
+    int k;
+    REAL g0=0, C=0, S=0, ee[3], oe[3], r2=0, det, g2;
+    for(k=0;k<3;++k){
+        ee[k] = 1.0/comm_L_eff[k];
+        oe[k] = comm_L_a[k]*ee[k];
+        g0 += ee[k];
+    }
+    g0 /= 3.0;
+    for(k=0;k<3;++k){
+        REAL c2 = cos(k*(4.0*M_PI/3.0)), s2 = sin(k*(4.0*M_PI/3.0));
+        C += ee[k]*c2 - oe[k]*s2;
+        S += ee[k]*s2 + oe[k]*c2;
+    }
+    C /= 3.0; S /= 3.0;
+    for(k=0;k<3;++k){
+        REAL c2 = cos(k*(4.0*M_PI/3.0)), s2 = sin(k*(4.0*M_PI/3.0));
+        REAL d1 = ee[k] - (g0 + C*c2 + S*s2);
+        REAL d2 = oe[k] - (-C*s2 + S*c2);
+        r2 += d1*d1 + d2*d2;
+    }
+    comm_L_resid = sqrt(r2/6.0)/g0;
+    det = (g0+C)*(g0-C) - S*S;
+    comm_L_mat[0][0] =  (g0-C)/det;
+    comm_L_mat[1][1] =  (g0+C)/det;
+    comm_L_mat[0][1] = -S/det;
+    comm_L_mat[1][0] = -S/det;
+    g2 = sqrt(C*C+S*S);
+    comm_L_max  = 1.0/(g0-g2);
+    comm_L_min  = 1.0/(g0+g2);
+    comm_L_mean = 0.5*(comm_L_max+comm_L_min);
+    comm_L_aniso = (comm_L_max-comm_L_min)/(comm_L_max+comm_L_min);
+    comm_L_axis_min_deg = 0.5*atan2(S,C)*(180.0/M_PI);   /* max Gamma = min L */
+    if(comm_L_axis_min_deg < 0) comm_L_axis_min_deg += 180.0;
+}
+
 
 #define UD_OUTPUT (*CTRL).o->cmd_uAB[0]
 #define UQ_OUTPUT (*CTRL).o->cmd_uAB[1]
@@ -193,10 +296,13 @@ void init_COMM(){
     for(i=0;i<COMM_IV_SIZE_R1;++i){
         COMM.i_phase_data_R1[i] = 0.0;
         COMM.v_phase_data_R1[i] = 0.0;
+        COMM.iq_data_R1[i] = 0.0;
     }
+    COMM.kq = 0.0;
     for(i=0;i<COMM_IV_SIZE_L1;++i){
         COMM.i_data_L1[i] = 0.0;
         COMM.t_data_L1[i] = 0.0;
+        COMM.iq_data_L1[i] = 0.0;
     }
     COMM.inverter_voltage_drop = 0.0;
 
@@ -331,6 +437,14 @@ void COMM_PI_tuning(REAL LL, REAL RR, REAL BW_current, REAL delta, REAL JJ, REAL
 // 1：电阻辨识事件
 void COMM_resistanceId(REAL id_fb, REAL iq_fb){
     ++COMM.counterEntered;
+    /* excitation along phase k axis (same convention as v2), latched at run start; k=0 = original alpha behavior */
+    if(COMM.counterEntered<=1){
+        comm_v1_ex_k = comm_excite_phase;
+        if(comm_v1_ex_k < 0 || comm_v1_ex_k > 2) comm_v1_ex_k = 0;
+        comm_v1_ex_c = cos(comm_v1_ex_k * (2.0*M_PI/3.0));
+        comm_v1_ex_s = sin(comm_v1_ex_k * (2.0*M_PI/3.0));
+    }
+    REAL i_ex = id_fb*comm_v1_ex_c + iq_fb*comm_v1_ex_s;
     if(COMM.counterEntered<=1){
         // Current loop tuning (LL, RR, BW_c, delta, JJ, KE, npp)
         COMM_PI_tuning(d_sim.init.Ld, d_sim.init.R, 2*3.1415926*CL_TS_INVERSE * 0.025, 20, d_sim.init.Js, d_sim.init.KE, d_sim.init.npp);
@@ -349,7 +463,7 @@ void COMM_resistanceId(REAL id_fb, REAL iq_fb){
         #define FEEDBACK  iq_fb
     #else
         #define REGULATOR PID_iD
-        #define FEEDBACK  id_fb
+        #define FEEDBACK  i_ex
     #endif
 
     REGULATOR->Fbk = FEEDBACK;
@@ -360,8 +474,8 @@ void COMM_resistanceId(REAL id_fb, REAL iq_fb){
         UD_OUTPUT = 0.0;
         UQ_OUTPUT = REGULATOR->Out;
     #else
-        UD_OUTPUT = REGULATOR->Out;
-        UQ_OUTPUT = 0.0;
+        UD_OUTPUT = REGULATOR->Out * comm_v1_ex_c;
+        UQ_OUTPUT = REGULATOR->Out * comm_v1_ex_s;
     #endif
 
     // collect steady state data
@@ -370,8 +484,8 @@ void COMM_resistanceId(REAL id_fb, REAL iq_fb){
             COMM.current_sum += iq_fb;
             COMM.voltage_sum += UQ_OUTPUT;
         #else
-            COMM.current_sum += id_fb;
-            COMM.voltage_sum += UD_OUTPUT;
+            COMM.current_sum += i_ex;
+            COMM.voltage_sum += REGULATOR->Out;
         #endif
         COMM.counterSS += 1;
 
@@ -425,7 +539,7 @@ void COMM_resistanceId(REAL id_fb, REAL iq_fb){
                 #if EXCITE_BETA_AXIS_AND_MEASURE_PHASE_B
                     COMM.last_voltage_command = UQ_OUTPUT;
                 #else
-                    COMM.last_voltage_command = UD_OUTPUT;
+                    COMM.last_voltage_command = REGULATOR->Out; /* along phase-k axis */
                 #endif
                 COMM.bool_comm_status = 2;
                 COMM.counterEntered = 0;
@@ -443,7 +557,21 @@ void COMM_resistanceId(REAL id_fb, REAL iq_fb){
 }
 // 1a: 逆变器特性辨识
 void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
+    /* Excitation direction: phase k axis at k*120 deg (amplitude-invariant Clarke: A=0, B=120, C=240).
+       Latched at the first call of a run so that changing comm_excite_phase mid-run has no effect. */
+    static int16 ex_k = 0;
+    static REAL  ex_c = 1.0, ex_s = 0.0;
     ++COMM.counterEntered;
+    if(COMM.counterEntered<=1){
+        ex_k = comm_excite_phase;
+        if(ex_k < 0 || ex_k > 2) ex_k = 0;
+        ex_c = cos(ex_k * (2.0*M_PI/3.0));
+        ex_s = sin(ex_k * (2.0*M_PI/3.0));
+    }
+    /* Rotate measured alpha-beta current into the excitation frame:
+       i_ex = current of the excited phase, i_open = (i_m - i_n)/sqrt3 on the open (uncontrolled, u=0) axis */
+    REAL i_ex   =  id_fb*ex_c + iq_fb*ex_s;
+    REAL i_open = -id_fb*ex_s + iq_fb*ex_c;
     if(COMM.counterEntered<=1){
         // Current loop tuning (LL, RR, BW_c, delta, JJ, KE, npp)
         COMM_PI_tuning(d_sim.init.Ld, d_sim.init.R, 2*3.1415926*CL_TS_INVERSE * 0.025, 20, d_sim.init.Js, d_sim.init.KE, d_sim.init.npp);
@@ -487,8 +615,9 @@ void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
         #define FEEDBACK  iq_fb
     #else
         #define REGULATOR PID_iD
-        #define FEEDBACK  id_fb
+        #define FEEDBACK  i_ex
     #endif
+    static REAL iopen_sum = 0.0;
     REGULATOR->Fbk = FEEDBACK;
     REGULATOR->Ref = COMM.current_command;
     if(G.FLAG_TUNING_CURRENT_SCALE_FACTOR)
@@ -503,8 +632,9 @@ void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
         (*CTRL).i->cmd_iDQ[0] = 0.0;
         (*CTRL).i->cmd_iDQ[1] = REGULATOR->Ref;
     #else
-        UD_OUTPUT = REGULATOR->Out;
-        UQ_OUTPUT = 0.0;
+        /* voltage only along the excited phase axis; open axis voltage = 0 */
+        UD_OUTPUT = REGULATOR->Out * ex_c;
+        UQ_OUTPUT = REGULATOR->Out * ex_s;
 
         // for ParkSul2012
         (*CTRL).i->cmd_iDQ[0] = REGULATOR->Ref;
@@ -516,13 +646,15 @@ void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
             COMM.current_sum += iq_fb;
             COMM.voltage_sum += UQ_OUTPUT;
         #else
-            COMM.current_sum += id_fb;
-            COMM.voltage_sum += UD_OUTPUT;
+            COMM.current_sum += i_ex;
+            COMM.voltage_sum += REGULATOR->Out;
+            iopen_sum        += i_open;
         #endif
         COMM.counterSS += 1;
         if(COMM.counterSS>800){
             COMM.i_phase_data_R1[COMM.i] = COMM.current_sum/(REAL)COMM.counterSS * -SIN_DASH_2PI_SLASH_3;
             COMM.v_phase_data_R1[COMM.i] = COMM.voltage_sum/(REAL)COMM.counterSS * -SIN_DASH_2PI_SLASH_3;
+            COMM.iq_data_R1[COMM.i]      = iopen_sum       /(REAL)COMM.counterSS * -SIN_DASH_2PI_SLASH_3;
             #if PC_SIMULATION
                 printf("I=%f, U=%f\n", COMM.i_phase_data_R1[COMM.i], COMM.v_phase_data_R1[COMM.i]);
             #endif
@@ -534,6 +666,7 @@ void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
         // reset
         COMM.current_sum = 0.0;
         COMM.voltage_sum = 0.0;
+        iopen_sum = 0.0;
         COMM.counterSS = 0;
         // check steady state and assign boolean variable
         if(reachSteadyStateCurrent(REGULATOR->Ref-REGULATOR->Fbk, RS_ID_MAXIMUM_CURRENT)){
@@ -555,6 +688,21 @@ void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
                     }
                     COMM.R = m;
                     COMM.inverter_voltage_drop = b;
+                }
+                {
+                    /* open-axis current slope -> Rn/Rm of the two return phases (m=k+1, n=k+2):
+                       i_open = -i_k*(Rn-Rm)/(sqrt3*(Rm+Rn))  =>  Rn/Rm = (1-sqrt3*kq)/(1+sqrt3*kq) */
+                    REAL mq, bq, rq;
+                    linreg((int)(1.0*NOS_II), COMM.i_phase_data_R1, COMM.iq_data_R1, &mq, &bq, &rq);
+                    COMM.kq = mq;
+                    comm_R_eq[ex_k]     = COMM.R;
+                    comm_drop[ex_k]     = COMM.inverter_voltage_drop;
+                    comm_kq[ex_k]       = mq;
+                    comm_ratio_nm[ex_k] = (1.0 - 1.7320508*mq) / (1.0 + 1.7320508*mq);
+                    comm_done_mask |= (1 << ex_k);
+                    if(comm_done_mask == 7){
+                        COMM_solve_phase_R();
+                    }
                 }
                 #if PC_SIMULATION
                     printf("R=%g Ohm, inverter_voltage_drop=%g\n", COMM.R, COMM.inverter_voltage_drop);
@@ -590,6 +738,81 @@ void COMM_resistanceId_v2(REAL id_fb, REAL iq_fb){
     #undef RS_ID_LOW_CURRENT
     #undef REGULATOR
     #undef FEEDBACK
+}
+
+/* 2'：电感阶跃辨识（沿 phase k 轴，YZK 用）
+   Starts right after COMM_resistanceId (v1), bias = last stair (-IN along phase k, phases: k=-IN, others=+IN/2,
+   no zero crossing -> dead-time drop is constant and cancels in the incremental model).
+   Step: u_k = U0 + dU, dU = comm_L_step_ratio*U0 (same sign as bias -> |i| grows), open axis u = 0.
+   Model (incremental, per sample, Ts units):  dU*n = (L/Ts)*di_k[n] + R*S[n] + c,  S = trapezoid sum of di_k
+   (c absorbs the PWM update delay; first COMM_L_SKIP samples excluded).
+   Open axis: di_o[n] = a*di_k[n] + b*S[n] + c'  ->  a = Gamma_ok/Gamma_kk (resistive coupling goes into b). */
+#define COMM_L_SKIP 2
+void COMM_inductanceId_stepK(REAL id_fb, REAL iq_fb){
+    static REAL y[COMM_IV_SIZE_L1], x1[COMM_IV_SIZE_L1], x2[COMM_IV_SIZE_L1], yo[COMM_IV_SIZE_L1];
+    const int16 k = comm_v1_ex_k;
+    const REAL  c = comm_v1_ex_c, s = comm_v1_ex_s;
+    REAL i_ex   =  id_fb*c + iq_fb*s;
+    REAL i_open = -id_fb*s + iq_fb*c;
+    REAL dU = comm_L_step_ratio * COMM.last_voltage_command;
+    int n = COMM.counterEntered;
+
+    if(n == 0){
+        #if WHO_IS_USER == USER_YZK
+            comm_L_pos0[k][0]   = YZK_CTRL.disFbk_X;
+            comm_L_pos0[k][1]   = YZK_CTRL.disFbk_Y;
+            comm_L_theta_deg[k] = YZK_CTRL.ellipse_theta_mech_deg;
+        #endif
+    }
+    if(n < COMM_IV_SIZE_L1){
+        COMM.i_data_L1[n]  = i_ex;
+        COMM.iq_data_L1[n] = i_open;
+        COMM.t_data_L1[n]  = n*CL_TS;
+        COMM.counterEntered = n + 1;
+        UD_OUTPUT = (COMM.last_voltage_command + dU) * c;
+        UQ_OUTPUT = (COMM.last_voltage_command + dU) * s;
+        return;
+    }
+
+    /* window finished: zero voltage, fit */
+    UD_OUTPUT = 0.0;
+    UQ_OUTPUT = 0.0;
+    {
+        int j, m = 0;
+        REAL i0 = COMM.i_data_L1[0], io0 = COMM.iq_data_L1[0];
+        REAL S = 0.0, di_prev = 0.0, p1, p2;
+        for(j=1;j<COMM_IV_SIZE_L1;++j){
+            REAL di = COMM.i_data_L1[j] - i0;
+            S += 0.5*(di + di_prev);
+            di_prev = di;
+            if(j >= COMM_L_SKIP){
+                y[m]  = dU * (REAL)j;
+                x1[m] = di;
+                x2[m] = S;
+                yo[m] = COMM.iq_data_L1[j] - io0;
+                ++m;
+            }
+        }
+        ls2c(m, y, x1, x2, &p1, &p2);
+        comm_L_eff[k]  = p1 * CL_TS;
+        comm_L_Rfit[k] = p2;
+        ls2c(m, yo, x1, x2, &p1, &p2);
+        comm_L_a[k]    = p1;
+        comm_L_dU[k]   = dU;
+        for(j=0;j<COMM_IV_SIZE_L1;++j){ comm_L_i_save[k][j] = COMM.i_data_L1[j]; comm_L_io_save[k][j] = COMM.iq_data_L1[j]; }
+        comm_L_I0[k]   = i0;
+        #if WHO_IS_USER == USER_YZK
+            comm_L_pos1[k][0] = YZK_CTRL.disFbk_X;
+            comm_L_pos1[k][1] = YZK_CTRL.disFbk_Y;
+        #endif
+        COMM.L = comm_L_eff[k];
+        comm_L_done_mask |= (1 << k);
+        if(comm_L_done_mask == 7){
+            COMM_solve_L_matrix();
+        }
+    }
+    COMM.bool_comm_status = -1; /* skip ver3 (broken: mz_timebase never advances -> holds DC) */
+    COMM.counterEntered = 0;
 }
 
 // 2/3：电感辨识事件
@@ -1218,7 +1441,11 @@ void StepByStepCommissioning_NEW_WB(){
         }
     }else if(COMM.bool_comm_status == 2){
         // 电感辨识（阶跃）
-        COMM_inductanceId( (*CTRL).i->iAB[0], (*CTRL).i->iAB[1] );
+        #if WHO_IS_USER == USER_YZK
+            COMM_inductanceId_stepK( (*CTRL).i->iAB[0], (*CTRL).i->iAB[1] ); // along comm_excite_phase, ends with status -1
+        #else
+            COMM_inductanceId( (*CTRL).i->iAB[0], (*CTRL).i->iAB[1] );
+        #endif
         // 电感辨识（方波）
         // COMM_inductanceId_ver2( (*CTRL).i->iAB[0], (*CTRL).i->iAB[1] );
 

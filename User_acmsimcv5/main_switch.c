@@ -25,7 +25,7 @@ st_motor_parameters     t_motor_1={0};
 st_enc                  t_enc_1={0};
 st_psd                  t_psd_1={0};
 st_controller_inputs    t_I_1={0};
-st_controller_states    t_S_1={0};
+st_controller_states    t_S_1={0};  
 st_controller_outputs   t_O_1={0};
 st_InverterNonlinearity t_inv_1={0}; // Because of the sv_count bug, I cannot declare t_inv in this .c file. // extern st_InverterNonlinearity t_inv; 
 st_capture              t_cap_1={0};
@@ -1006,6 +1006,17 @@ int  main_switch(long mode_select){
     case MODE_SELECT_SUSPENSION_CONTROl:  //7
         #if WHO_IS_USER == USER_YZK
             YZK_UpdateCommon();
+            if (axisCnt == 0){
+                YZK_ControlAxis1();
+            }else if (axisCnt == 1){
+                YZK_ControlAxis2();
+            }
+        #endif
+        break;
+    case MODE_SELECT_SUSPENSION_CURRENT_TEST:  //71
+        /* 两套都要设 71（debug_1/debug_2.mode_select），切换前先关 PWM */
+        #if WHO_IS_USER == USER_YZK
+            YZK_TestUpdateCommon();
             if (axisCnt == 0){
                 YZK_ControlAxis1();
             }else if (axisCnt == 1){

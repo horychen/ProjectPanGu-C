@@ -2,6 +2,8 @@
 #define SIMUSER_YZK_H
 
 #include "ACMSim.h"
+#include "ellipse_angle.h"
+#include "simuser_yzk_ctest.h"
 
 extern float test_sus;
 extern BOOL BOOL_DIRECT_FIELD_TEST;
@@ -106,6 +108,8 @@ struct YZK_2025_TIA_CTRL{
     /* Misc*/
     REAL varTheta;
     REAL varThetaOffset;
+    volatile REAL ellipse_theta_mech_deg; /* CCS watch: continuous mechanical angle in degrees. */
+    YZK_EllipseAngle ellipse;
     REAL OutPrev_alpha_1;
     REAL OutPrev_beta_1;
     REAL Out_alpha_1;
@@ -194,7 +198,9 @@ extern struct YZK_2025_TIA_CTRL YZK_CTRL;
 // void suspension_p4ps5_PD_Yaxis();
 /* Call Begin/End once per EPWM1 interrupt; mode 7 prepares common data lazily. */
 void YZK_BeginControlPeriod(void);
+void YZK_UpdateEllipseAngle(void);
 void YZK_UpdateCommon(void);
+void YZK_TestUpdateCommon(void);   /* mode 71 */
 void YZK_ControlAxis1(void);
 void YZK_ControlAxis2(void);
 void YZK_EndControlPeriod(void);

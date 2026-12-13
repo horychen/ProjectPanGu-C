@@ -18,6 +18,13 @@ extern REAL I_x;
 extern REAL CMD_I_y_1;
 extern REAL I_y;
 extern REAL I_DQ[2];
+#if WHO_IS_USER == USER_YZK
+/* simuser_yzk.c suspension position loop (DAC slots 70-77) */
+extern REAL yzk_pos_ref_mm[2];
+extern REAL yzk_pos_int_A[2];
+extern int  yzk_pos_state;
+extern int  yzk_pos_sat;
+#endif
 
 st_axis *Axis4DAC;
 #if NUMBER_OF_DSP_CORES == 2
@@ -164,16 +171,34 @@ void write_DAC_buffer(){
         // (*Axis4DAC).dac_watch[76] = YZK_CTRL.CMD_F_Y_Kp / 200;
         // (*Axis4DAC).dac_watch[77] = YZK_CTRL.CMD_F_Y_Kd / 200;
         // (*Axis4DAC).dac_watch[78] = YZK_CTRL.CMD_I_alpha / 10;
-        // (*Axis4DAC).dac_watch[79] = YZK_CTRL.CMD_I_beta / 10;
+        // (*Axis4DAC).dac_watch[79] = YZK_CTRL.CMD_I_be                        ta / 10;
+        #if WHO_IS_USER == USER_YZK
+        /* ===== 悬浮起浮观测（2026-12-02），channels_preset = 16 -> DAC0..7 = slot 70..77 =====
+         * 全部归一到 [-1, 1]（dac_watch ±1 -> DAC 板 ±3 V），不含实测电流。
+         *   位移：mm / 0.4      -> 1 = 0.4 mm（±3 V = ±0.4 mm，7.5 mV/um；2026-12-03 由 0.3 改，±0.25 间隙+噪声曾超 ±1）
+         *   力系电流：A  / 8         -> 1 = yzk_pos_imax_A（8 A），到 ±1 即限幅
+         *   角度：    rad / pi       -> ±1 = ±180 deg
+         *   状态：    state*0.25 + sat*0.1 -> 0 关, 0.25 斜坡, 0.5 运行, 0.75 跳闸；+0.1 = 力指令限幅中
+         */
+        (*Axis4DAC).dac_watch[70] = YZK_CTRL.disFbk_X     * (1.0 / 0.4);  // X 位移 (mm)，2026-12-03 代替 Y 参考斜坡（DAC4 噪声大）
+        (*Axis4DAC).dac_watch[71] = YZK_CTRL.CMD_F_X      * (1.0 / 8.0);  // X 力指令 iF_x (A)
+        (*Axis4DAC).dac_watch[72] = YZK_CTRL.CMD_F_Y      * (1.0 / 8.0);  // Y 力指令 iF_y (A)，稳态≈Iff
+        (*Axis4DAC).dac_watch[73] = yzk_pos_int_A[1]      * (1.0 / 8.0);  // Y 积分项 (A)，重力前馈残差
+        (*Axis4DAC).dac_watch[74] = YZK_CTRL.disFbk_X     * (1.0 / 0.4);  // X 位移 (mm)
+        (*Axis4DAC).dac_watch[75] = YZK_CTRL.disFbk_Y     * (1.0 / 0.4);  // Y 位移 (mm)
+        (*Axis4DAC).dac_watch[76] = YZK_CTRL.varTheta     * (1.0 / M_PI); // 电角度 θe（确认冻结/实时）
+        (*Axis4DAC).dac_watch[77] = yzk_pos_state * 0.25 + yzk_pos_sat * 0.1; // 位置环状态，可做示波器触发
+        #else
         /* Two axis test*/
-        (*Axis4DAC).dac_watch[70] = CTRL_1.i->cmd_iDQ[0] / 6;
-        (*Axis4DAC).dac_watch[71] = I_DQ[0] / 6;
-        (*Axis4DAC).dac_watch[72] = CTRL_1.i->cmd_iDQ[1] / 6;
-        (*Axis4DAC).dac_watch[73] = I_DQ[1]  / 6;
-        (*Axis4DAC).dac_watch[74] = CMD_I_x_1 / 6;
-        (*Axis4DAC).dac_watch[75] = I_x / 6;
-        (*Axis4DAC).dac_watch[76] = CMD_I_y_1 / 6;
-        (*Axis4DAC).dac_watch[77] = I_y / 6;
+        (*Axis4DAC).dac_watch[70] = YZK_CTRL.disFbk_Y * 4; //CTRL_1.i->iAB[0] * 0.25
+        (*Axis4DAC).dac_watch[71] = I_DQ[0] / 6; //CTRL_1.i->iAB[1] * 0.25
+        (*Axis4DAC).dac_watch[72] = CTRL_1.i->cmd_iDQ[1] / 6; //CTRL_2.i->iAB[0] * 0.25
+        (*Axis4DAC).dac_watch[73] = I_DQ[1]  / 6; //CTRL_2.i->iAB[1] * 0.25
+        (*Axis4DAC).dac_watch[74] = CTRL_1.i->iAB[0] * 0.25; //CMD_I_x_1 / 6;
+        (*Axis4DAC).dac_watch[75] = CTRL_1.i->iAB[1] * 0.25; //I_x / 6;
+        (*Axis4DAC).dac_watch[76] = CTRL_2.i->iAB[0] * 0.25; //CMD_I_y_1 / 6;
+        (*Axis4DAC).dac_watch[77] = CTRL_2.i->iAB[1] * 0.25; //I_y / 6;
+        #endif
         // (*Axis4DAC).dac_watch[84] = Axis->place_sensor[4] / 11;
         // (*Axis4DAC).dac_watch[85] = Axis->place_sensor[5] / 11;
 
@@ -238,6 +263,38 @@ void write_DAC_buffer(){
             (*Axis4DAC).dac_watch[78] = FE.AFEOE.theta_e * 0.1;
             (*Axis4DAC).dac_watch[79] = FE.AFEOE.theta_d*0.1;
 
+        #endif
+
+        #if WHO_IS_USER == USER_YZK
+            // /* ===== 悬浮电流→力 测试观测量（2026-11-26）=====
+            //  * 只用本用户空闲的槽位：10-16, 38, 39, 52, 57, 58-61, 64, 65, 78
+            //  * 比例：电流 x0.25（与 dac_watch[6] 相同）；位移 mm x1.0；角度 rad / pi（+-pi -> +-1）
+            //  * 预设：channels_preset = 17 电流跟踪，18 误差/母线利用率，19 力方向（位移+角度）
+            //  */
+            // /* 实测电流 iAB（定子 alpha-beta 坐标） */
+            // (*Axis4DAC).dac_watch[10] = CTRL_1.i->iAB[0] * 0.25;
+            // (*Axis4DAC).dac_watch[11] = CTRL_1.i->iAB[1] * 0.25;
+            // (*Axis4DAC).dac_watch[12] = CTRL_2.i->iAB[0] * 0.25;
+            // (*Axis4DAC).dac_watch[13] = CTRL_2.i->iAB[1] * 0.25;
+            // /* 电流环总指令 = 转矩部分 cmd_iAB + 悬浮部分 CMD_I（即 Err_I 所用的参考） */
+            // (*Axis4DAC).dac_watch[14] = (CTRL_1.o->cmd_iAB[0] + YZK_CTRL.CMD_I_alpha_1) * 0.25;
+            // (*Axis4DAC).dac_watch[15] = (CTRL_1.o->cmd_iAB[1] + YZK_CTRL.CMD_I_beta_1 ) * 0.25;
+            // (*Axis4DAC).dac_watch[16] = (CTRL_2.o->cmd_iAB[0] + YZK_CTRL.CMD_I_alpha_2) * 0.25;
+            // (*Axis4DAC).dac_watch[38] = (CTRL_2.o->cmd_iAB[1] + YZK_CTRL.CMD_I_beta_2 ) * 0.25;
+            // /* 电流误差 */
+            // (*Axis4DAC).dac_watch[39] = YZK_CTRL.Err_I_alpha_1 * 0.25;
+            // (*Axis4DAC).dac_watch[58] = YZK_CTRL.Err_I_beta_1  * 0.25;
+            // (*Axis4DAC).dac_watch[59] = YZK_CTRL.Err_I_alpha_2 * 0.25;
+            // (*Axis4DAC).dac_watch[60] = YZK_CTRL.Err_I_beta_2  * 0.25;
+            // /* 母线电压利用率（接近 1 = 饱和） */
+            // (*Axis4DAC).dac_watch[61] = YZK_CTRL.dc_bus_utilization_ratio_1;
+            // (*Axis4DAC).dac_watch[64] = YZK_CTRL.dc_bus_utilization_ratio_2;
+            // /* 径向位移（相对几何中心，mm） */
+            // (*Axis4DAC).dac_watch[65] = YZK_CTRL.disFbk_X;
+            // (*Axis4DAC).dac_watch[78] = YZK_CTRL.disFbk_Y;
+            // /* 角度：机械角（椭圆估角，-pi..pi）与电角度 varTheta */
+            // (*Axis4DAC).dac_watch[52] = YZK_CTRL.ellipse.theta_mech_rad * (1.0 / M_PI);
+            // (*Axis4DAC).dac_watch[57] = YZK_CTRL.varTheta * (1.0 / M_PI);
         #endif
 
 
@@ -409,8 +466,8 @@ void write_DAC_buffer(){
             (*Axis4DAC).channels[6] = 41; // OBSV.theta_d
             (*Axis4DAC).channels[7] = 51; // AFE_USED.theta_d *0.1
         }else if((*Axis4DAC).channels_preset==16){(*Axis4DAC).channels_preset=0;
-        /* For suspension PD control */
-            (*Axis4DAC).channels[0] = 70;// 70; 78 for test square wave 
+        /* For suspension PD control (YZK 2026-12-03: 70 X(was Yref) 71 FX 72 FY 73 Y-int 74 X 75 Y 76 θe 77 state) */
+            (*Axis4DAC).channels[0] = 70;// 70; 78 for test square wave
             (*Axis4DAC).channels[1] = 71; // 71; 
             (*Axis4DAC).channels[2] = 72; 
             (*Axis4DAC).channels[3] = 73; 
@@ -418,6 +475,36 @@ void write_DAC_buffer(){
             (*Axis4DAC).channels[5] = 75; 
             (*Axis4DAC).channels[6] = 76; 
             (*Axis4DAC).channels[7] = 77; 
+        }else if((*Axis4DAC).channels_preset==17){(*Axis4DAC).channels_preset=0;
+        /* YZK suspension: current tracking, both inverters */
+            (*Axis4DAC).channels[0] = 14; // ref  alpha_1
+            (*Axis4DAC).channels[1] = 10; // iAB  alpha_1
+            (*Axis4DAC).channels[2] = 15; // ref  beta_1
+            (*Axis4DAC).channels[3] = 11; // iAB  beta_1
+            (*Axis4DAC).channels[4] = 16; // ref  alpha_2
+            (*Axis4DAC).channels[5] = 12; // iAB  alpha_2
+            (*Axis4DAC).channels[6] = 38; // ref  beta_2
+            (*Axis4DAC).channels[7] = 13; // iAB  beta_2
+        }else if((*Axis4DAC).channels_preset==18){(*Axis4DAC).channels_preset=0;
+        /* YZK suspension: current error and voltage saturation */
+            (*Axis4DAC).channels[0] = 39; // Err_I_alpha_1
+            (*Axis4DAC).channels[1] = 58; // Err_I_beta_1
+            (*Axis4DAC).channels[2] = 59; // Err_I_alpha_2
+            (*Axis4DAC).channels[3] = 60; // Err_I_beta_2
+            (*Axis4DAC).channels[4] = 61; // dc_bus_utilization_ratio_1
+            (*Axis4DAC).channels[5] = 64; // dc_bus_utilization_ratio_2
+            (*Axis4DAC).channels[6] = 10; // iAB alpha_1
+            (*Axis4DAC).channels[7] = 12; // iAB alpha_2
+        }else if((*Axis4DAC).channels_preset==19){(*Axis4DAC).channels_preset=0;
+        /* YZK suspension: force direction (current -> displacement, with angle) */
+            (*Axis4DAC).channels[0] = 65; // disFbk_X (mm)
+            (*Axis4DAC).channels[1] = 78; // disFbk_Y (mm)
+            (*Axis4DAC).channels[2] = 52; // ellipse.theta_mech_rad / pi
+            (*Axis4DAC).channels[3] = 57; // varTheta / pi
+            (*Axis4DAC).channels[4] = 10; // iAB alpha_1
+            (*Axis4DAC).channels[5] = 11; // iAB beta_1
+            (*Axis4DAC).channels[6] = 12; // iAB alpha_2
+            (*Axis4DAC).channels[7] = 13; // iAB beta_2
         }
 
         if(IPCRtoLFlagBusy(IPC_FLAG7) == 0){

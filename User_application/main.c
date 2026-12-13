@@ -236,7 +236,7 @@ void main_measurement(){
     #if WHO_IS_USER == USER_YZK
         // measurement_displacement_count();
         // measurement_displacement_count_optical_sensor();
-        // Shared displacement voltages must be converted once, before mode 7 scales them.
+        // Convert shared voltages and update the ellipse once per interrupt, even with PWM off.
         if (axisCnt == 0 || use_first_set_three_phase == 2){
             main_adc_measurement();
         }
@@ -350,6 +350,209 @@ REAL debug_motor_enc_direction[2] = {1.0, 1.0};
 // REAL BOOL_eccentricity = FALSE;
 // REAL DISP_X = 0;
 REAL place_sensor[8];
+
+/* ===== 位移传感器读数诊断（ADS8688 CH0/1/2，连续运行，不需要触发）=====
+ * 统计通道 [0..4] = CH0 电压, CH1 电压, CH2 电压, disp_v[0](X=CH0-CH2), disp_v[1](Y=CH1-CH2)
+ * 每 disp_diag_N 个采样（默认 2000 = 0.2 s）自动刷新一次结果，disp_diag_done_cnt 递增。
+ *   disp_diag_run   1 = 连续统计（默认），0 = 停止
+ *   disp_diag_hold  1 = 冻结显示结果（便于抄数），0 = 继续刷新；两者都不会被程序改写
+ *   disp_diag_mean_v / std_v / min_v / max_v [5]   电压 (V)
+ *   disp_diag_mean_gap_mm[2] / mean_fbk_mm[2]       由 mean_v[3..4] 换算的间隙 / 相对中心位移
+ *   disp_diag_raw_min / raw_max [3]   原始码；disp_diag_rail_cnt[3] 贴近 0/65535 的次数（>0 = 饱和/量程不对）
+ *   disp_diag_same_cnt[3]  新数据与上一个完全相同的次数（≈fresh 说明通道冻结）
+ *   disp_diag_fresh        窗口内 CPU2 送来新数据的次数（应≈N）
+ * 标定打点（不会自动清零）：
+ *   1. 在 disp_cal_label_mm 填入千分表读数（mm）
+ *   2. 把 disp_cal_take 改成任意一个与当前不同的值（例如 +1）
+ *   3. 程序丢弃当前窗口，用下一个完整窗口的平均值写入 disp_cal_pts[disp_cal_count]，disp_cal_count+1
+ *   disp_cal_count 写 0 可清空表；表最多 DISP_CAL_MAX 点
+ * disp_diag_raw_now / v_now 实时刷新。
+ */
+/* ===== X/Y 电涡流位移换算（米朗 ML33，四线制电压输出，量程/线性区 0-2 mm）=====
+ * 接线：CH0 = X 输出+，CH1 = Y 输出+，CH2 = 输出-（公共信号地），均对 ADS8688 AGND 单端采样。
+ *   disp_v[k]   = place_sensor[ch] - place_sensor[ref]     前置器真实输出电压 (V)
+ *   disp_gap_mm = k * disp_v                               探头到被测面的间隙 (mm)，线性区 0..2
+ *   disFbk_X/Y  = disp_sign * (disp_gap_mm - disp_gap0_mm)  相对几何中心的位移 (mm)，中心 = 0
+ * 参数：
+ *   disp_k_mm_per_v  2mm / 满量程电压：0-5V 输出 → 0.4（与旧代码一致），0-10V 输出 → 0.2。
+ *                    用 disp_diag 看探头远离时的饱和电压（≈5V 还是 ≈10V）确认。
+ *   disp_sign        +/- 侧尚未确认。探头在 +X(+Y) 侧取 -1（转子向 + 走间隙变小），在 - 侧取 +1。
+ *   disp_gap0_mm     转子在几何中心时的间隙。占位 = 旧 CMD_X/Y（1.68 / 1.10 mm），需间隙圆标定替换。
+ *   disp_use_ref     1 = 减去 CH2；0 = 不减（对比 CH2 是否只引入噪声）
+ *   disp_out_of_range bit0/bit1：X/Y 间隙超出线性区 [disp_lin_min_mm, disp_lin_max_mm]
+ */
+int  disp_ch_x = 0;
+int  disp_ch_y = 1;
+int  disp_ch_ref = 2;
+int  disp_use_ref = 1;
+/* 2026-11-26 间隙圆标定（13 点，剔除 1 个未贴边点）：
+ *   中心 Vx0 = 1.955 V, Vy0 = 1.345 V；半轴 X 1.108 V / Y 0.491 V（比 2.26，轴倾斜 ≈3°，正交良好）
+ *   灵敏度按保护轴承单边间隙 0.25 mm 反算（前置器出厂标定有漂移，不再用名义值）：
+ *     k_x = 0.25 / 1.108 = 0.2256 mm/V（名义 0-10V: 0.2，偏 +13%）
+ *     k_y = 0.25 / 0.491 = 0.5092 mm/V（名义 0-5V : 0.4，偏 +27%）
+ *     前提：探头截面处的可动半径 = 0.25 mm（杠杆比≈1）；否则 k 按 L_probe/L_touchdown 缩放
+ *   gap0_mm = k * V0，仅作中心参考，不再代表出厂意义上的绝对间隙
+ *   坐标：+X = 指向 X 探头；+Y = 竖直向上（Y 探头在转子下方）
+ *   历史值：名义 k {0.2,0.4} / gap0 {0.391,0.538}；最早 k {0.4,0.4}，sign {-1,-1}，gap0 {1.68,1.10}
+ * 2026-12-01 Y 零点重标：I=0 贴底读数 -0.392 mm，上下总行程约 0.45 mm（顶部约 +0.06）
+ *   → 中心偏 -0.165 mm，gap0_y 0.685 → 0.52（k 不变；原因推测为温漂，每次实验前建议用顶/底两点复核）
+ * 2026-12-02 Y 再次漂移：底 -0.18 / 顶 +0.28 mm（行程 0.46）→ 中心 +0.05 mm，gap0_y 0.52 → 0.57
+ * 2026-12-03 底 -0.270 / 顶 +0.162 mm（行程 0.43）→ 中心 -0.054 mm，gap0_y 0.57 → 0.52（用户 CCS 标定后确认）
+ * 2026-12-03 起浮剧烈振动后 Y 探头标度变了：顶/底变成 ±0.27（行程 0.54，原来 0.44）
+ *   → Y 读数放大了 1.23 倍（等于 Y 位置环增益 ×1.23）。按行程 0.44 恢复：
+ *   k_y 0.5092 × 0.44/0.54 = 0.4149；gap0_y 0.52 × 0.44/0.54 = 0.4237（中心电压不变）。复核：顶/底应读 ±0.22
+ * 2026-12-03 四壁重标（模式 71 推壁读数）：X -0.19 ~ +0.26，Y -0.24 ~ +0.28
+ *   以保护轴承间隙 ±0.25 mm 为准，两轴都平移到中心并缩放到 ±0.25：
+ *   X 中心 +0.035、标度 x1.1111；Y 中心 +0.020、标度 x0.9615。复核：四壁应读 ±0.25
+ * 2026-12-03 用户决定：Y 恢复 k 0.5092 / gap0 0.52（读数约 ±0.27，中心正确；顶部读数不稳定，不再按行程缩放）。X 保留四壁重标值。
+ */
+REAL disp_k_mm_per_v[2] = {0.2507, 0.5092};
+REAL disp_sign[2]       = {-1.0, +1.0};
+REAL disp_gap0_mm[2]    = {0.4511, 0.52};
+REAL disp_lin_min_mm = 0.0, disp_lin_max_mm = 2.0;
+REAL disp_v[2];
+REAL disp_gap_mm[2];
+int  disp_out_of_range = 0;
+
+#define DISP_DIAG_CH  3   /* 原始通道数 */
+#define DISP_DIAG_ST  5   /* 统计量个数：3 个原始通道 + X/Y 差分 */
+#define DISP_CAL_MAX  40
+const int disp_diag_adc_ch[DISP_DIAG_CH] = {0, 1, 2};
+Uint32 disp_ipc_update_cnt = 0;           /* 在 read_count_from_cpu02_dsp_cores_2() 里累加 */
+int    disp_diag_run  = 1;
+int    disp_diag_hold = 0;
+Uint32 disp_diag_N = 2000;
+Uint32 disp_diag_done_cnt = 0;
+Uint32 disp_diag_fresh = 0;
+Uint16 disp_diag_raw_now[DISP_DIAG_CH];
+REAL   disp_diag_v_now[DISP_DIAG_CH];
+REAL   disp_diag_mean_v[DISP_DIAG_ST], disp_diag_std_v[DISP_DIAG_ST];
+REAL   disp_diag_min_v[DISP_DIAG_ST],  disp_diag_max_v[DISP_DIAG_ST];
+REAL   disp_diag_mean_gap_mm[2], disp_diag_mean_fbk_mm[2];
+Uint16 disp_diag_raw_min[DISP_DIAG_CH], disp_diag_raw_max[DISP_DIAG_CH];
+Uint32 disp_diag_rail_cnt[DISP_DIAG_CH], disp_diag_same_cnt[DISP_DIAG_CH];
+
+typedef struct {
+    REAL label_mm;      /* 用户填的千分表读数 */
+    REAL vx, vy;        /* 窗口平均 disp_v[0], disp_v[1] (V) */
+    REAL gap_x, gap_y;  /* 对应间隙 (mm)，按打点时的 disp_k_mm_per_v */
+    REAL std_x, std_y;  /* 窗口内标准差 (V) */
+} disp_cal_pt_t;
+REAL   disp_cal_label_mm = 0;
+int    disp_cal_take = 0;
+int    disp_cal_count = 0;
+int    disp_cal_pending = 0;               /* 只读：1 = 正在等待打点窗口 */
+disp_cal_pt_t disp_cal_pts[DISP_CAL_MAX];
+
+static Uint32 dd_n = 0, dd_ipc_start = 0, dd_ipc_last = 0;
+static int    dd_take_last = 0;
+static REAL   dd_label = 0;
+static double dd_sum[DISP_DIAG_ST], dd_sq[DISP_DIAG_ST];
+static REAL   dd_vmin[DISP_DIAG_ST], dd_vmax[DISP_DIAG_ST];
+static Uint16 dd_prev_raw[DISP_DIAG_CH];
+static Uint16 dd_rmin[DISP_DIAG_CH], dd_rmax[DISP_DIAG_CH];
+static Uint32 dd_rail[DISP_DIAG_CH], dd_same[DISP_DIAG_CH];
+
+static void disp_diag_reset_window(void){
+    int k;
+    dd_n = 0; dd_ipc_start = disp_ipc_update_cnt;
+    for (k = 0; k < DISP_DIAG_ST; k++){
+        dd_sum[k] = dd_sq[k] = 0; dd_vmin[k] = 1e9; dd_vmax[k] = -1e9;
+    }
+    for (k = 0; k < DISP_DIAG_CH; k++){
+        dd_rail[k] = dd_same[k] = 0; dd_rmin[k] = 0xFFFF; dd_rmax[k] = 0;
+        dd_prev_raw[k] = disp_diag_raw_now[k];
+    }
+}
+
+static void disp_diag_update(void){
+    int k;
+    REAL v[DISP_DIAG_ST];
+    int fresh = (disp_ipc_update_cnt != dd_ipc_last);
+    dd_ipc_last = disp_ipc_update_cnt;
+
+    for (k = 0; k < DISP_DIAG_CH; k++){
+        int c = disp_diag_adc_ch[k];
+        disp_diag_raw_now[k] = (Uint16)Axis_2.adc_data[c];
+        disp_diag_v_now[k]   = place_sensor[c];
+        v[k] = place_sensor[c];
+    }
+    v[3] = disp_v[0];
+    v[4] = disp_v[1];
+
+    if (!disp_diag_run){ dd_n = 0; return; }
+    if (disp_diag_N < 10) disp_diag_N = 10;
+    if (disp_cal_count < 0 || disp_cal_count > DISP_CAL_MAX) disp_cal_count = 0;
+
+    /* 打点请求：丢弃当前窗口，下一个完整窗口用于打点 */
+    if (disp_cal_take != dd_take_last){
+        dd_take_last = disp_cal_take;
+        dd_label = disp_cal_label_mm;
+        disp_cal_pending = 1;
+        dd_n = 0;
+    }
+    if (dd_n == 0) disp_diag_reset_window();
+
+    for (k = 0; k < DISP_DIAG_ST; k++){
+        dd_sum[k] += v[k]; dd_sq[k] += (double)v[k] * v[k];
+        if (v[k] < dd_vmin[k]) dd_vmin[k] = v[k];
+        if (v[k] > dd_vmax[k]) dd_vmax[k] = v[k];
+    }
+    for (k = 0; k < DISP_DIAG_CH; k++){
+        Uint16 r = disp_diag_raw_now[k];
+        if (r < dd_rmin[k]) dd_rmin[k] = r;
+        if (r > dd_rmax[k]) dd_rmax[k] = r;
+        if (r <= 16 || r >= 65519) dd_rail[k]++;
+        if (fresh){
+            if (r == dd_prev_raw[k]) dd_same[k]++;
+            dd_prev_raw[k] = r;
+        }
+    }
+
+    if (++dd_n >= disp_diag_N){
+        REAL m[DISP_DIAG_ST], sd[DISP_DIAG_ST];
+        for (k = 0; k < DISP_DIAG_ST; k++){
+            double mm = dd_sum[k] / dd_n;
+            double var = dd_sq[k] / dd_n - mm * mm;
+            m[k] = (REAL)mm;
+            sd[k] = (REAL)(var > 0 ? sqrt(var) : 0);
+        }
+        if (!disp_diag_hold){
+            for (k = 0; k < DISP_DIAG_ST; k++){
+                disp_diag_mean_v[k] = m[k];
+                disp_diag_std_v[k]  = sd[k];
+                disp_diag_min_v[k]  = dd_vmin[k];
+                disp_diag_max_v[k]  = dd_vmax[k];
+            }
+            for (k = 0; k < 2; k++){
+                disp_diag_mean_gap_mm[k] = disp_k_mm_per_v[k] * m[3 + k];
+                disp_diag_mean_fbk_mm[k] = disp_sign[k] * (disp_diag_mean_gap_mm[k] - disp_gap0_mm[k]);
+            }
+            for (k = 0; k < DISP_DIAG_CH; k++){
+                disp_diag_raw_min[k]  = dd_rmin[k];
+                disp_diag_raw_max[k]  = dd_rmax[k];
+                disp_diag_rail_cnt[k] = dd_rail[k];
+                disp_diag_same_cnt[k] = dd_same[k];
+            }
+            disp_diag_fresh = disp_ipc_update_cnt - dd_ipc_start;
+        }
+        if (disp_cal_pending){
+            if (disp_cal_count < DISP_CAL_MAX){
+                disp_cal_pt_t *p = &disp_cal_pts[disp_cal_count];
+                p->label_mm = dd_label;
+                p->vx = m[3];  p->vy = m[4];
+                p->gap_x = disp_k_mm_per_v[0] * m[3];
+                p->gap_y = disp_k_mm_per_v[1] * m[4];
+                p->std_x = sd[3]; p->std_y = sd[4];
+                disp_cal_count++;
+            }
+            disp_cal_pending = 0;
+        }
+        disp_diag_done_cnt++;
+        dd_n = 0;
+    }
+}
+
 void main_adc_measurement(){
     // if(adc_cnt % 3 == 0)
     // {
@@ -366,8 +569,24 @@ void main_adc_measurement(){
         place_sensor[4] = ((REAL)(Axis_2.adc_data[4]) - Axis_2.adc_offset_ex[4]) * Axis_2.adc_scale_ex[4];
         place_sensor[6] = ((REAL)(Axis_2.adc_data[6]) - Axis_2.adc_offset_ex[6]) * Axis_2.adc_scale_ex[6];
 
-        YZK_CTRL.disFbk_X = (place_sensor[2] - place_sensor[3]) * 0.4;
-        YZK_CTRL.disFbk_Y = (place_sensor[4] - place_sensor[6]) * 0.4;
+        /* 旧公式（2026-11-26 停用）：X 用 CH2-CH3，Y 用 CH4-CH6，CH4/CH6 实为椭圆测角探头。
+         * YZK_CTRL.disFbk_X = (place_sensor[2] - place_sensor[3]) * 0.4;
+         * YZK_CTRL.disFbk_Y = (place_sensor[4] - place_sensor[6]) * 0.4;
+         */
+        {
+            REAL vref = disp_use_ref ? place_sensor[disp_ch_ref] : 0.0;
+            disp_v[0] = place_sensor[disp_ch_x] - vref;
+            disp_v[1] = place_sensor[disp_ch_y] - vref;
+            disp_gap_mm[0] = disp_k_mm_per_v[0] * disp_v[0];
+            disp_gap_mm[1] = disp_k_mm_per_v[1] * disp_v[1];
+            disp_out_of_range = 0;
+            if (disp_gap_mm[0] < disp_lin_min_mm || disp_gap_mm[0] > disp_lin_max_mm) disp_out_of_range |= 1;
+            if (disp_gap_mm[1] < disp_lin_min_mm || disp_gap_mm[1] > disp_lin_max_mm) disp_out_of_range |= 2;
+            YZK_CTRL.disFbk_X = disp_sign[0] * (disp_gap_mm[0] - disp_gap0_mm[0]);
+            YZK_CTRL.disFbk_Y = disp_sign[1] * (disp_gap_mm[1] - disp_gap0_mm[1]);
+        }
+        YZK_UpdateEllipseAngle();
+        disp_diag_update();
     // }
     // adc_cnt++;
     // Axis->place_sensor[2] = Axis->place_sensor[4];
@@ -1619,15 +1838,19 @@ void read_count_from_cpu02_dsp_cores_2()
         counter_missing_position_measurement = 0;
         position_count_SCI_shank_fromCPU2 = Read.SCI_shank_position_count;
         position_count_SCI_hip_fromCPU2 = Read.SCI_hip_position_count;
-        Axis->adc_data[0] = Read.adc_raw[0];
-        Axis->adc_data[1] = Read.adc_raw[1];
-        Axis->adc_data[2] = Read.adc_raw[2];
-        Axis->adc_data[3] = Read.adc_raw[3];
-        Axis->adc_data[4] = Read.adc_raw[4];
-        Axis->adc_data[5] = Read.adc_raw[5];
-        Axis->adc_data[6] = Read.adc_raw[6];
-        Axis->adc_data[7] = Read.adc_raw[7];
-        //            position_count_CAN_ID0x01_fromCPU2 = Read.CAN_position_count_ID0x01;
+        /* Shared displacement ADC bank: main_adc_measurement always reads Axis_2,
+         * including when only axis 1 is running. Do not depend on the last Axis pointer.
+         */
+        Axis_2.adc_data[0] = Read.adc_raw[0];
+        Axis_2.adc_data[1] = Read.adc_raw[1];
+        Axis_2.adc_data[2] = Read.adc_raw[2];
+        Axis_2.adc_data[3] = Read.adc_raw[3];
+        Axis_2.adc_data[4] = Read.adc_raw[4];
+        Axis_2.adc_data[5] = Read.adc_raw[5];
+        Axis_2.adc_data[6] = Read.adc_raw[6];
+        Axis_2.adc_data[7] = Read.adc_raw[7];
+        disp_ipc_update_cnt++;
+        //          position_count_CAN_ID0x01_fromCPU2 = Read.CAN_position_count_ID0x01;
         //            position_count_CAN_ID0x03_fromCPU2 = Read.CAN_position_count_ID0x03;
         IPCRtoLFlagAcknowledge(IPC_FLAG11);
 
