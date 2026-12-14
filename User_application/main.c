@@ -405,11 +405,14 @@ int  disp_use_ref = 1;
  *   以保护轴承间隙 ±0.25 mm 为准，两轴都平移到中心并缩放到 ±0.25：
  *   X 中心 +0.035、标度 x1.1111；Y 中心 +0.020、标度 x0.9615。复核：四壁应读 ±0.25
  * 2026-12-03 用户决定：Y 恢复 k 0.5092 / gap0 0.52（读数约 ±0.27，中心正确；顶部读数不稳定，不再按行程缩放）。X 保留四壁重标值。
+ * 2026-12-14 Y 探头零点随温度漂移，用户在 CCS 现场重设 gap0_y（-0.24 → -0.17，当前可悬浮值写入）。
+ *   gap0_y < 0 时原始 disp_gap_mm[1] 会小于 0，所以 disp_lin_min_mm 改为 -1.0，否则 disp_out_of_range 一使能就 trip 2。
+ *   gap0_y 每天可能还要按顶/底读数重调；它只影响悬浮力的常数部分（积分器吸收），不影响 yzk_pos_ff1。
  */
 REAL disp_k_mm_per_v[2] = {0.2507, 0.5092};
 REAL disp_sign[2]       = {-1.0, +1.0};
-REAL disp_gap0_mm[2]    = {0.4511, 0.52};
-REAL disp_lin_min_mm = 0.0, disp_lin_max_mm = 2.0;
+REAL disp_gap0_mm[2]    = {0.4511, -0.17};
+REAL disp_lin_min_mm = -1.0, disp_lin_max_mm = 2.0;
 REAL disp_v[2];
 REAL disp_gap_mm[2];
 int  disp_out_of_range = 0;

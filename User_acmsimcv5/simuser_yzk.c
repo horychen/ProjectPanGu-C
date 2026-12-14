@@ -640,10 +640,32 @@ REAL yzk_pos_Ki[2]    = {60.0, 55.0};   /* A/(mm*s)    */
 REAL yzk_pos_Kd[2]    = {0.08, 0.052};  /* A/(mm/s)    */
 REAL yzk_pos_fd_hz    = 200.0;    /* derivative filter */
 REAL yzk_pos_lpf_hz   = 500.0;    /* measurement LPF, 0 = off */
-REAL yzk_pos_Iff_A    = 3.8;      /* gravity feed-forward magnitude (I_W); 2026-12-02 step R 4.5 A fwd+rev fit: 3.5-3.9 A (T2 gave 4.1) */
+REAL yzk_pos_Iff_A    = 4.5;      /* gravity feed-forward magnitude. 2026-12-14 board: 3.8 could not lift at theta_m 166/180
+                                     (needed iF_y up to 5.0 A there); 4.5 lifts at every angle tried. */
 REAL yzk_pos_Iff_deg  = 88.0;     /* its force direction; step R: phi_g -86..-96 => anti-gravity 84..94 deg (T2 gave 80) */
 REAL yzk_pos_imax_A   = 8.0;      /* force-frame current vector limit (6.5 left only 2.7 A above Iff -> sat limit cycle) */
-REAL yzk_pos_ramp_s   = 0.5;      /* lift-off reference ramp */
+REAL yzk_pos_ramp_s   = 1.5;      /* lift-off reference ramp (2026-12-14 working value; was 0.5) */
+/* 2026-12-14 once-per-revolution feed-forward (magnetic eccentricity), ADDED to Iff,
+ * PER AXIS (k = 0 X, 1 Y; user request, so X and Y can be tuned/zeroed independently):
+ *   iF_ff1[k] = ff1_A[k] * cos(th - ff1_phi_deg[k]),  th = theta_m (+180 deg if ff1_flip)
+ * Full-turn levitated fit (Iff 3.8 and 4.5 sessions, same result within 0.15 A):
+ *   iF_x = -0.43 + 0.51 cos(th - 42),  iF_y = 4.41 + 0.56 cos(th - 139)
+ *   (phases ~90 deg apart, equal amplitude -> a ~0.53 A vector turning WITH the rotor;
+ *   the per-axis defaults are the raw fit). With ff1 on, use Iff 4.43 A @ 95.6 deg.
+ * Steady iF does not depend on Iff/Kp/Ki/Kd; a probe ZERO shift only changes the constant
+ * part (Kneg*shift), which the integrator absorbs -> ff1 coefficients are a rotor property.
+ * CAUTION theta_m is only known modulo 180 deg: the ellipse branch is chosen when the
+ * angle first becomes valid (BOOL_eccentricity=1 + calibrated=1). Do that with the rotor at
+ * its natural rest (~45 deg) so the branch matches the fit. Wrong branch => ff1 doubles
+ * the error instead of cancelling it: watch yzk_pos_ff1_chk (see below), fix with ff1_flip. */
+int  yzk_pos_ff1_enable = 0;
+REAL yzk_pos_ff1_A[2]       = {0.51, 0.56};    /* A,  [0] X, [1] Y (0 = that axis off) */
+REAL yzk_pos_ff1_phi_deg[2] = {42.0, 139.0};   /* deg, theta_m where that axis' term peaks */
+int  yzk_pos_ff1_flip   = 0;      /* 1 = add 180 deg (other ellipse branch) */
+/* read-only: applied ff1 vector, and int_A projected on its direction.
+ * Right branch: chk ~ 0 (|chk| < ~0.4, only probe-zero drift). Wrong branch: chk ~ -1.0..-1.14. */
+REAL yzk_pos_ff1_now_A[2];
+REAL yzk_pos_ff1_chk = 0.0;
 REAL yzk_pos_trip_mm  = 0.10;     /* |e| limit after the ramp (was 0.15) */
 REAL yzk_pos_trip_ms  = 3.0;      /* ... for this long (was 20) */
 /* read-only */
@@ -743,6 +765,19 @@ static BOOL yzk_pos_update(void)
         }
         u[0] = yzk_pos_Iff_A * cos(yzk_pos_Iff_deg * (M_PI / 180.0));
         u[1] = yzk_pos_Iff_A * sin(yzk_pos_Iff_deg * (M_PI / 180.0));
+        yzk_pos_ff1_now_A[0] = yzk_pos_ff1_now_A[1] = 0.0;
+        if (yzk_pos_ff1_enable) {
+            /* bounded (-pi, pi] angle, same branch as ellipse_theta_mech_deg; the unwrapped
+             * degree watch value loses float resolution after many turns (spinning). */
+            REAL th = YZK_CTRL.ellipse.theta_mech_rad + (yzk_pos_ff1_flip ? M_PI : 0.0);
+            for (k = 0; k < 2; ++k) {
+                REAL a = th - yzk_pos_ff1_phi_deg[k] * (M_PI / 180.0);
+                if (yzk_is_finite(a) && yzk_is_finite(yzk_pos_ff1_A[k])) {
+                    yzk_pos_ff1_now_A[k] = yzk_pos_ff1_A[k] * cos(a);
+                    u[k] += yzk_pos_ff1_now_A[k];
+                }
+            }
+        }
         for (k = 0; k < 2; ++k) {
             u[k] += yzk_pos_Kp[k] * yzk_pos_err_mm[k] + yzk_pos_int_A[k] - yzk_pos_Kd[k] * yzk_pos_dx_mmps[k];
         }
@@ -761,6 +796,10 @@ static BOOL yzk_pos_update(void)
         }
         yzk_pos_iF_A[0] = u[0];
         yzk_pos_iF_A[1] = u[1];
+        {
+            REAL m = sqrt(yzk_pos_ff1_now_A[0] * yzk_pos_ff1_now_A[0] + yzk_pos_ff1_now_A[1] * yzk_pos_ff1_now_A[1]);
+            yzk_pos_ff1_chk = (m > 1e-6) ? (yzk_pos_int_A[0] * yzk_pos_ff1_now_A[0] + yzk_pos_int_A[1] * yzk_pos_ff1_now_A[1]) / m : 0.0;
+        }
 
         if (yzk_pos_state == 2 &&
             (fabs(yzk_pos_err_mm[0]) > yzk_pos_trip_mm || fabs(yzk_pos_err_mm[1]) > yzk_pos_trip_mm)) {
