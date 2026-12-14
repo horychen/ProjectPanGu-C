@@ -4,6 +4,7 @@
 #include "ACMSim.h"
 #include "ellipse_angle.h"
 #include "simuser_yzk_ctest.h"
+#include "simuser_yzk_ptest.h"
 
 extern float test_sus;
 extern BOOL BOOL_DIRECT_FIELD_TEST;
@@ -201,6 +202,7 @@ void YZK_BeginControlPeriod(void);
 void YZK_UpdateEllipseAngle(void);
 void YZK_UpdateCommon(void);
 void YZK_TestUpdateCommon(void);   /* mode 71 */
+void YZK_PosTestUpdateCommon(void); /* mode 72: mode 7 + position-loop sweep (simuser_yzk_ptest.c) */
 void YZK_ControlAxis1(void);
 void YZK_ControlAxis2(void);
 void YZK_EndControlPeriod(void);

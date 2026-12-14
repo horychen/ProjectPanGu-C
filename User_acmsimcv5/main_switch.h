@@ -39,6 +39,7 @@
 #define MODE_SELECT_POSITION_IMPEDANCE_CONTROL 52
 #define MODE_SELECT_SUSPENSION_CONTROl       7
 #define MODE_SELECT_SUSPENSION_CURRENT_TEST  71 // YZK: 悬浮电流环测试（同模式7的PI，指令来自 simuser_yzk_ctest.c）
+#define MODE_SELECT_SUSPENSION_POSLOOP_SWEEP 72 // YZK: 悬浮位置环扫频（= 模式7 + 注入，simuser_yzk_ptest.c）
 #define MODE_SELECT_COMMISSIONING            9
 #define MODE_SELECT_NYQUIST_PLOTTING         91
 #define MODE_SELECT_UDQ_GIVEN_TEST           98

@@ -133,6 +133,7 @@ void init_YZK_ALL(){
     yzk_dfpi_reset();
     yzk_pos_reset();         /* position loop needs a fresh yzk_pos_enable 0 -> 1 edge */
     YZK_CT_ResetRuntime();   /* mode 71 test restarts from scratch; its parameters are kept */
+    YZK_PT_ResetRuntime();   /* mode 72 sweep stops; parameters and results are kept */
     /* XY方向 */
     /* disFbk_X/Y 已改为相对几何中心的位移（mm，见 main.c disp_gap0_mm），中心指令为 0。
      * 旧值（绝对间隙）：CMD_X = 1.68; CMD_Y = 1.10; */
@@ -681,6 +682,10 @@ static int  yzk_pos_prev_enable = 1;   /* 1: needs a 0 -> 1 edge */
 static REAL yzk_pos_r0[2], yzk_pos_t, yzk_pos_trip_t;
 static REAL yzk_pos_prev_xf[2];
 
+/* Mode 72 only: TRUE while YZK_PosTestUpdateCommon runs the common update, so the
+ * position loop adds the sweep injection (simuser_yzk_ptest.c). Mode 7: always FALSE. */
+static BOOL yzk_pt_hook = FALSE;
+
 static void yzk_pos_reset(void)
 {
     int k;
@@ -780,6 +785,13 @@ static BOOL yzk_pos_update(void)
         }
         for (k = 0; k < 2; ++k) {
             u[k] += yzk_pos_Kp[k] * yzk_pos_err_mm[k] + yzk_pos_int_A[k] - yzk_pos_Kd[k] * yzk_pos_dx_mmps[k];
+        }
+        if (yzk_pt_hook) {
+            /* mode 72 sweep: sine added at the plant input; u (FF + PID) is the controller output */
+            REAL d[2];
+            YZK_PT_Inject(CL_TS, yzk_pos_state, x, yzk_pos_err_mm, u, yzk_pos_imax_A, d);
+            u[0] += d[0];
+            u[1] += d[1];
         }
         mag = sqrt(u[0] * u[0] + u[1] * u[1]);
         yzk_pos_sat = (yzk_pos_imax_A > 0.0 && mag > yzk_pos_imax_A);
@@ -1052,6 +1064,20 @@ void YZK_TestUpdateCommon(void){
     yzk_log_update();
     yzk_ct_ran = TRUE;
     yzk_common_ready = TRUE;
+}
+
+/* ===== Mode 72: position-loop sweep while levitated (simuser_yzk_ptest.c) =====
+ * Exactly mode 7 (same angle, position loop, torque command, current PI); the only
+ * difference is that the position loop adds the YZK_PT_Inject sine to iF.
+ * Both axes must be 72 (debug_1/debug_2.mode_select); switch modes with PWM off.
+ */
+void YZK_PosTestUpdateCommon(void){
+    int mismatch = (use_first_set_three_phase == -1 && debug_1.mode_select != debug_2.mode_select);
+    if (yzk_common_ready) return;
+    yzk_pt_hook = !mismatch;
+    YZK_UpdateCommon();
+    yzk_pt_hook = FALSE;
+    YZK_PT_Supervise(CL_TS, yzk_pos_state, mismatch);
 }
 
 static int yzk_ct_saturated(REAL ua, REAL ub, REAL lim, REAL util){

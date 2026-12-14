@@ -105,6 +105,7 @@ SECTIONS
     MYGLOBALS_2: >RAMGS9,PAGE = 1
     MYTABLE_3: >RAMGS9,PAGE = 1
     YZK_LOGBUF: >RAMGS12,PAGE = 1   /* simuser_yzk.c yzk_log_buf, 4000 words */
+    YZK_PTBUF: >RAMGS13,PAGE = 1    /* simuser_yzk_ptest.c mode-72 sweep results, ~1.6k words */
 
 #ifdef __TI_COMPILER_VERSION__
    ramfuncs            : LOAD = FLASHD,

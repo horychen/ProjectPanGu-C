@@ -1024,6 +1024,17 @@ int  main_switch(long mode_select){
             }
         #endif
         break;
+    case MODE_SELECT_SUSPENSION_POSLOOP_SWEEP:  //72
+        /* 两套都要设 72；= 模式 7 悬浮 + 位置环扫频注入（模式 7 本身不受影响） */
+        #if WHO_IS_USER == USER_YZK
+            YZK_PosTestUpdateCommon();
+            if (axisCnt == 0){
+                YZK_ControlAxis1();
+            }else if (axisCnt == 1){
+                YZK_ControlAxis2();
+            }
+        #endif
+        break;
     case MODE_SELECT_FOC: // 3
         (*CTRL).i->cmd_iDQ[0] = (*debug).set_id_command;
         (*CTRL).i->cmd_iDQ[1] = (*debug).set_iq_command;
